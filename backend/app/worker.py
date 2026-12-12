@@ -1,0 +1,230 @@
+"""The job worker: claims queued jobs one at a time and processes their videos.
+
+The API starts it automatically. To run it yourself (WORKER_AUTOSTART=false),
+from the backend folder:  python -m app.worker
+"""
+
+import logging
+import multiprocessing
+import os
+import shutil
+import signal
+import socket
+import threading
+import uuid
+from pathlib import Path
+
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import Settings, get_settings
+from app.db.session import SessionLocal
+from app.media.errors import Cancelled, MediaError
+from app.models import Job, VideoMedia
+from app.services import job_service, worker_status
+from app.services.worker_supervisor import SETUP_FAILED
+
+logger = logging.getLogger("vidfuse.worker")
+
+
+def new_worker_id() -> str:
+    return f"{socket.gethostname()[:40]}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+class _Heartbeat:
+    """Keeps the claim alive while a job runs, and notices if it has been lost."""
+
+    def __init__(self, sessions: sessionmaker, settings: Settings, job_id: str, worker_id: str):
+        self.lost = threading.Event()
+        self._done = threading.Event()
+        self._args = (sessions, job_id, worker_id)
+        self._interval = min(settings.job_stale_after_seconds / 4, 15)
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        sessions, job_id, worker_id = self._args
+        while not self._done.wait(self._interval):
+            try:
+                with sessions() as db:
+                    if not job_service.heartbeat(db, job_id, worker_id):
+                        self.lost.set()
+                        return
+            except SQLAlchemyError:
+                logger.warning("Could not record a heartbeat; trying again.")
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self._done.set()
+        self._thread.join()
+
+
+def process_job(
+    sessions: sessionmaker[Session], settings: Settings, tools, job: Job, worker_id: str,
+    stop: threading.Event,
+) -> None:
+    """Process one claimed job and record the outcome. Originals are never deleted."""
+    from app.media.pipeline import process_video
+
+    stage = "starting"
+    root = settings.data_path / "processed" / job.video_id
+    staging = root / f".tmp-{uuid.uuid4().hex[:12]}"
+
+    def on_stage(name: str) -> None:
+        nonlocal stage
+        stage = name
+        with sessions() as db:
+            if not job_service.set_stage(db, job.id, worker_id, name):
+                raise Cancelled
+
+    with _Heartbeat(sessions, settings, job.id, worker_id) as heartbeat:
+        def cancel() -> bool:
+            return stop.is_set() or heartbeat.lost.is_set()
+
+        try:
+            video = settings.data_path / job.video.storage_key
+            if not video.is_file():
+                raise MediaError("The video file is gone. Upload it again.")
+            _remove_unrecorded_results(sessions, settings, job.video_id, root)
+            metadata = process_video(tools, settings, video, staging, on_stage, cancel)
+            final = root / f"run-{uuid.uuid4().hex[:12]}"
+            staging.replace(final)
+            record = VideoMedia(
+                video_id=job.video_id,
+                artifacts_key=final.relative_to(settings.data_path).as_posix(),
+                **metadata,
+            )
+            saved = False
+            try:
+                with sessions() as db:
+                    saved = job_service.complete_job(db, job.id, worker_id, record)
+            finally:
+                if not saved:
+                    shutil.rmtree(final, ignore_errors=True)
+            if saved:
+                logger.info("Job %s completed", job.id)
+        except Cancelled:
+            if stop.is_set():
+                with sessions() as db:
+                    job_service.release_job(db, job.id, worker_id)
+                logger.info("Job %s queued again because the worker is stopping", job.id)
+        except MediaError as error:
+            logger.warning("Job %s failed at %s: %s", job.id, stage, error)
+            with sessions() as db:
+                job_service.fail_job(db, job.id, worker_id, stage, str(error))
+        except Exception as error:
+            logger.exception("Job %s hit an unexpected error at %s", job.id, stage)
+            # OSError.strerror has no file path in it; other messages might.
+            detail = getattr(error, "strerror", None) or type(error).__name__
+            with sessions() as db:
+                job_service.retry_or_fail(
+                    db, settings, job.id, worker_id, stage, f"Processing error: {detail}."
+                )
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _remove_unrecorded_results(sessions, settings: Settings, video_id: str, root: Path) -> None:
+    """Delete partial output left by an interrupted run. Recorded results are kept."""
+    if not root.is_dir():
+        return
+    with sessions() as db:
+        keep = db.scalar(select(VideoMedia.artifacts_key).where(VideoMedia.video_id == video_id))
+    for folder in root.iterdir():
+        if folder.is_dir() and folder.relative_to(settings.data_path).as_posix() != keep:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+def run_next_job(
+    sessions: sessionmaker[Session], settings: Settings, tools, worker_id: str,
+    stop: threading.Event,
+) -> str | None:
+    """Claim and process one job. Returns its id, or None if nothing is queued."""
+    with sessions() as db:
+        job = job_service.claim_next_job(db, settings, worker_id)
+        if job is None:
+            return None
+        _ = job.video  # loaded before the session closes
+    logger.info("Job %s claimed (attempt %s)", job.id, job.attempts)
+    process_job(sessions, settings, tools, job, worker_id, stop)
+    return job.id
+
+
+def check_setup(sessions: sessionmaker[Session], settings: Settings):
+    """Fail before claiming anything if this computer cannot process videos."""
+    try:
+        from app.media import pipeline  # noqa: F401  (imports OpenCV and PySceneDetect)
+    except ImportError as error:
+        raise RuntimeError(
+            f"A media library is missing ({error.name}). See 'Media processing' in README.md."
+        ) from error
+    from app.media.ffmpeg import find_tools
+
+    tools = find_tools(settings.ffmpeg_path)
+    try:
+        with sessions() as db:
+            db.execute(select(VideoMedia.video_id).limit(1))
+    except SQLAlchemyError as error:
+        raise RuntimeError("The database is not up to date. Run: alembic upgrade head") from error
+    return tools
+
+
+def run(external_stop=None) -> int:
+    """Process jobs until asked to stop. `external_stop` is set by the API process."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s:     [worker] %(message)s")
+    settings = get_settings()
+    stop = threading.Event()
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):  # SIGBREAK exists on Windows only
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), lambda *_: stop.set())
+
+    try:
+        tools = check_setup(SessionLocal, settings)
+    except (RuntimeError, OSError) as error:
+        logger.error("%s", error)
+        return SETUP_FAILED
+
+    def keep_alive() -> None:
+        parent = multiprocessing.parent_process()
+        while not stop.is_set():
+            if (external_stop is not None and external_stop.is_set()) or (
+                parent is not None and not parent.is_alive()
+            ):
+                stop.set()
+                return
+            try:
+                worker_status.beat(settings)
+            except OSError:
+                logger.warning("Could not write the worker status file.")
+            stop.wait(worker_status.BEAT_SECONDS / 4)
+
+    worker_status.beat(settings)
+    threading.Thread(target=keep_alive, daemon=True).start()
+    worker_id = new_worker_id()
+    logger.info("Ready (FFmpeg %s)", tools.version)
+    while not stop.is_set():
+        try:
+            job_id = run_next_job(SessionLocal, settings, tools, worker_id, stop)
+        except SQLAlchemyError:
+            logger.exception("Database error; trying again.")
+            job_id = None
+        # Pause when idle, and after a job that was queued again, so retries are spaced out.
+        if job_id is None or _is_queued(job_id):
+            stop.wait(settings.worker_poll_interval_seconds)
+    logger.info("Stopped")
+    return 0
+
+
+def _is_queued(job_id: str) -> bool:
+    try:
+        with SessionLocal() as db:
+            return db.scalar(select(Job.status).where(Job.id == job_id)) == "queued"
+    except SQLAlchemyError:
+        return True
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())
