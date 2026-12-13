@@ -7,6 +7,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 from app.models.user import utc_now
 from app.models.video import Video, new_id
+from app.models.video_analysis import VideoAnalysis
 
 
 class JobStatus(StrEnum):
@@ -43,3 +44,11 @@ class Job(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     video: Mapped[Video] = relationship(lazy="joined")
+    # Read-only view of the AI analysis of this job's video (None until media is processed).
+    analysis: Mapped[VideoAnalysis | None] = relationship(
+        primaryjoin="Job.video_id == VideoAnalysis.video_id",
+        foreign_keys="VideoAnalysis.video_id",
+        viewonly=True,
+        uselist=False,
+        lazy="joined",
+    )

@@ -1,15 +1,18 @@
 """Storing an upload: stream to disk, validate, then record the video and its job."""
 
 import logging
+import shutil
 from collections.abc import AsyncIterator
 
 from fastapi.concurrency import run_in_threadpool
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.models import Job, Video
+from app.models import Job, Video, VideoAnalysis, VideoMedia
 from app.models.video import new_id
 from app.services import video_validation as validation
+from app.services.file_access import safe_data_path
 
 logger = logging.getLogger(__name__)
 
@@ -96,3 +99,71 @@ def _save(db: Session, job: Job) -> None:
     except Exception:
         db.rollback()
         raise
+
+
+def get_owned_video(db: Session, user_id: int, video_id: str) -> Video | None:
+    return db.scalar(select(Video).where(Video.id == video_id, Video.user_id == user_id))
+
+
+# ---------- deletion ----------
+
+_PENDING_FILE = "pending-deletions.txt"
+
+
+def delete_video(db: Session, settings: Settings, user_id: int, video_id: str) -> bool:
+    """Delete a video of this user: database rows first (one transaction), then the files.
+
+    A worker that is still processing the video loses its claim when the rows go, so it
+    saves nothing and removes its own output. Returns False if the video is not this user's."""
+    video = get_owned_video(db, user_id, video_id)
+    if video is None:
+        return False
+    storage_key = video.storage_key
+    try:
+        for table in (VideoAnalysis, VideoMedia, Job):
+            db.execute(delete(table).where(table.video_id == video_id))
+        db.execute(delete(Video).where(Video.id == video_id))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    remove_files(settings, [storage_key, f"processed/{video_id}"])
+    return True
+
+
+def remove_files(settings: Settings, keys: list[str]) -> None:
+    """Remove files or folders under DATA_DIR. Any that cannot be removed right now (for
+    example a file another program still has open on Windows) are written to a list that
+    the worker retries (purge_pending_deletions)."""
+    leftovers = []
+    for key in keys:
+        try:
+            path = safe_data_path(settings, key)
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+        except ValueError:
+            logger.error("Refused to delete a path outside the data directory")
+        except OSError:
+            logger.warning("Could not remove %s yet; will retry", key)
+            leftovers.append(key)
+    if leftovers:
+        list_file = settings.data_path / _PENDING_FILE
+        with list_file.open("a", encoding="utf-8") as file:
+            file.writelines(f"{key}\n" for key in leftovers)
+
+
+def purge_pending_deletions(settings: Settings) -> int:
+    """Retry files that could not be removed earlier. Returns how many are still pending."""
+    list_file = settings.data_path / _PENDING_FILE
+    try:
+        keys = list_file.read_text(encoding="utf-8").split()
+    except OSError:
+        return 0
+    list_file.unlink(missing_ok=True)
+    remove_files(settings, sorted(set(keys)))
+    try:
+        return len(list_file.read_text(encoding="utf-8").split())
+    except OSError:
+        return 0

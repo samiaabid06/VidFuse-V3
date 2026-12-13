@@ -27,6 +27,15 @@ class VideoPublic(_FromDatabase):
     created_at: datetime
 
 
+class AnalysisState(_FromDatabase):
+    """Progress of the AI analysis, which is separate from the media job's own status."""
+
+    status: Literal["queued", "processing", "completed", "failed"]
+    stage: str | None
+    error_message: str | None
+    finished_at: datetime | None
+
+
 class JobPublic(_FromDatabase):
     id: str
     status: Literal["queued", "processing", "completed", "failed"]
@@ -38,6 +47,8 @@ class JobPublic(_FromDatabase):
     started_at: datetime | None
     finished_at: datetime | None
     video: VideoPublic
+    # None until media processing has finished (or when AI analysis is turned off).
+    analysis: AnalysisState | None = None
 
 
 class Scene(BaseModel):

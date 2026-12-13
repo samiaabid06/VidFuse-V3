@@ -16,7 +16,8 @@ export function Layout() {
   const navigate = useNavigate();
 
   useEffect(() => {
-    document.title = `${TITLES[pathname] ?? 'Page not found'} | VidFuse-V3`;
+    const title = pathname.startsWith('/videos/') ? 'Video' : (TITLES[pathname] ?? 'Page not found');
+    document.title = `${title} | VidFuse-V3`;
     window.scrollTo?.(0, 0);
   }, [pathname]);
 

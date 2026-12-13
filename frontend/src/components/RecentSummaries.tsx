@@ -1,24 +1,13 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ApiError } from '../api/client';
-import { listJobs, retryJob, type JobList, type JobStatus } from '../api/videos';
+import { ANALYSIS_STAGES, MEDIA_STAGES, STATUS_LABELS } from '../api/labels';
+import { deleteVideo, listJobs, retryAnalysis, retryJob, type JobList } from '../api/videos';
 import { useAuth } from '../auth/AuthContext';
 import { readToken } from '../auth/tokenStorage';
 import { formatDuration, formatSize } from '../format';
 import { Alert } from './Alert';
 
-const LABELS: Record<JobStatus, string> = {
-  queued: 'Queued',
-  processing: 'Processing',
-  completed: 'Completed',
-  failed: 'Failed',
-};
-const STAGES: Record<string, string> = {
-  probe: 'Reading video details',
-  frames: 'Extracting frames',
-  scenes: 'Detecting scenes',
-  saving: 'Saving results',
-};
 const PAGE = 5;
 const MAX = 100; // the most the API returns in one request
 const REFRESH_MS = 3_000;
@@ -30,10 +19,17 @@ export function RecentSummaries({ refreshKey }: { refreshKey: number }) {
   const [error, setError] = useState<string>();
   const [limit, setLimit] = useState(PAGE);
   const [version, setVersion] = useState(0); // bumped to reload
+  const [confirmDelete, setConfirmDelete] = useState<string>();
 
   // Never show one account's list to another.
   const list = data && data.userId === userId ? data.list : undefined;
-  const unfinished = list?.items.some((job) => job.status === 'queued' || job.status === 'processing');
+  const unfinished = list?.items.some(
+    (job) =>
+      job.status === 'queued' ||
+      job.status === 'processing' ||
+      job.analysis?.status === 'queued' ||
+      job.analysis?.status === 'processing',
+  );
 
   function report(caught: unknown) {
     if (caught instanceof ApiError && caught.status === 401) expireSession();
@@ -76,6 +72,29 @@ export function RecentSummaries({ refreshKey }: { refreshKey: number }) {
     }
   }
 
+  async function retryAi(jobId: string) {
+    const token = readToken();
+    if (!token) return;
+    try {
+      await retryAnalysis(token, jobId);
+      setVersion((value) => value + 1);
+    } catch (caught) {
+      report(caught);
+    }
+  }
+
+  async function remove(videoId: string) {
+    const token = readToken();
+    if (!token) return;
+    try {
+      await deleteVideo(token, videoId);
+      setConfirmDelete(undefined);
+      setVersion((value) => value + 1);
+    } catch (caught) {
+      report(caught);
+    }
+  }
+
   const signedIn = userId !== null;
 
   return (
@@ -95,18 +114,40 @@ export function RecentSummaries({ refreshKey }: { refreshKey: number }) {
             {list.items.map((job) => (
               <li key={job.id}>
                 <div className="job-head">
-                  <span className="job-name">{job.video.original_filename}</span>
-                  <span className={`badge badge-${job.status}`}>{LABELS[job.status]}</span>
+                  <Link className="job-name" to={`/videos/${job.id}`}>
+                    {job.video.original_filename}
+                  </Link>
+                  <span className={`badge badge-${job.status}`}>{STATUS_LABELS[job.status]}</span>
                 </div>
                 <p className="job-meta">
                   {formatDuration(job.video.duration_seconds)} long, {formatSize(job.video.size_bytes)}, added{' '}
                   {new Date(job.created_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
                 </p>
                 {job.status === 'processing' && (
-                  <p className="job-meta">{STAGES[job.stage ?? ''] ?? 'Starting'}…</p>
+                  <p className="job-meta">{MEDIA_STAGES[job.stage ?? ''] ?? 'Starting'}…</p>
                 )}
-                {job.status === 'completed' && (
+                {job.status === 'completed' && !job.analysis && (
                   <p className="job-meta">Frames and scenes are ready. Transcript and summary are not available yet.</p>
+                )}
+                {job.status === 'completed' && job.analysis?.status === 'queued' && (
+                  <p className="job-meta">Frames and scenes are ready. AI analysis is waiting to start.</p>
+                )}
+                {job.status === 'completed' && job.analysis?.status === 'processing' && (
+                  <p className="job-meta">AI analysis: {ANALYSIS_STAGES[job.analysis.stage ?? ''] ?? 'Starting'}…</p>
+                )}
+                {job.status === 'completed' && job.analysis?.status === 'completed' && (
+                  <p className="job-meta">
+                    Summary, important moments, transcript and highlight video are ready.{' '}
+                    <Link to={`/videos/${job.id}`}>Open results</Link>
+                  </p>
+                )}
+                {job.status === 'completed' && job.analysis?.status === 'failed' && (
+                  <p className="job-error">
+                    AI analysis failed: {job.analysis.error_message ?? 'unknown error'}{' '}
+                    <button type="button" className="link-button" onClick={() => void retryAi(job.id)}>
+                      Retry analysis
+                    </button>
+                  </p>
                 )}
                 {job.status === 'failed' && (
                   <p className="job-error">
@@ -116,6 +157,23 @@ export function RecentSummaries({ refreshKey }: { refreshKey: number }) {
                     </button>
                   </p>
                 )}
+                <p className="job-actions">
+                  {confirmDelete === job.id ? (
+                    <>
+                      Delete this video and all its files?{' '}
+                      <button type="button" className="link-button job-delete" onClick={() => void remove(job.video.id)}>
+                        Yes, delete
+                      </button>{' '}
+                      <button type="button" className="link-button" onClick={() => setConfirmDelete(undefined)}>
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button type="button" className="link-button" onClick={() => setConfirmDelete(job.id)}>
+                      Delete
+                    </button>
+                  )}
+                </p>
               </li>
             ))}
           </ul>

@@ -63,6 +63,31 @@ class Settings(BaseSettings):
     scene_detection_threshold: float = Field(default=27.0, gt=0, le=255)
     scene_min_length_seconds: float = Field(default=0.6, gt=0, le=60)
 
+    # --- AI analysis (transcript, summary, highlights) ---
+    # Turn off to keep only media processing (no AI libraries or model downloads needed).
+    analysis_enabled: bool = True
+    ml_device: Literal["auto", "cpu", "cuda"] = "auto"
+    whisper_model_size: Literal["tiny", "base", "small"] = "base"
+    whisper_language: str | None = None  # None: detect the spoken language
+    clip_model_name: str = "ViT-B-32"
+    clip_pretrained: str = "laion2b_s34b_b79k"
+    text_model_name: str = "sentence-transformers/all-MiniLM-L6-v2"
+    # Trained model checkpoint. None: DATA_DIR/checkpoints/vidfuse.pt. Missing file means the
+    # unsupervised heuristic is used and the result says so.
+    checkpoint_path: str | None = None
+    summary_budget_ratio: float = Field(default=0.15, gt=0, le=0.5)  # share of the video kept
+    summary_max_sentences: int = Field(default=5, ge=1, le=20)
+    segment_max_seconds: float = Field(default=10, ge=1, le=120)  # longest selectable unit
+    highlight_min_seconds: float = Field(default=2.0, gt=0, le=60)  # shortest highlight clip
+    asset_token_expire_minutes: int = Field(default=10, ge=1, le=120)  # playback/download links
+
+    @property
+    def checkpoint_file(self) -> Path:
+        if self.checkpoint_path:
+            path = Path(self.checkpoint_path)
+            return path if path.is_absolute() else PROJECT_ROOT / path
+        return self.data_path / "checkpoints" / "vidfuse.pt"
+
     @property
     def data_path(self) -> Path:
         path = Path(self.data_dir)

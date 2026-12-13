@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app import __version__
-from app.api import auth, health, jobs, videos
+from app.api import analysis, auth, health, jobs, videos
 from app.core.config import get_settings
 from app.services.worker_supervisor import WorkerSupervisor
 
@@ -59,6 +59,8 @@ app.include_router(health.router, prefix="/api/v1")
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(videos.router, prefix="/api/v1")
 app.include_router(jobs.router, prefix="/api/v1")
+app.include_router(analysis.router, prefix="/api/v1")
+app.include_router(analysis.capabilities_router, prefix="/api/v1")
 
 
 @app.get("/", tags=["root"])

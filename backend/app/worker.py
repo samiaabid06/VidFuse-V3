@@ -21,8 +21,9 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings, get_settings
 from app.db.session import SessionLocal
 from app.media.errors import Cancelled, MediaError
-from app.models import Job, VideoMedia
-from app.services import job_service, worker_status
+from app.ml import availability
+from app.models import Job, Video, VideoAnalysis, VideoMedia
+from app.services import analysis_service, job_service, video_service, worker_status
 from app.services.worker_supervisor import SETUP_FAILED
 
 logger = logging.getLogger("vidfuse.worker")
@@ -35,9 +36,11 @@ def new_worker_id() -> str:
 class _Heartbeat:
     """Keeps the claim alive while a job runs, and notices if it has been lost."""
 
-    def __init__(self, sessions: sessionmaker, settings: Settings, job_id: str, worker_id: str):
+    def __init__(self, sessions: sessionmaker, settings: Settings, job_id: str, worker_id: str,
+                 beat=job_service.heartbeat):
         self.lost = threading.Event()
         self._done = threading.Event()
+        self._beat = beat
         self._args = (sessions, job_id, worker_id)
         self._interval = min(settings.job_stale_after_seconds / 4, 15)
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -47,7 +50,7 @@ class _Heartbeat:
         while not self._done.wait(self._interval):
             try:
                 with sessions() as db:
-                    if not job_service.heartbeat(db, job_id, worker_id):
+                    if not self._beat(db, job_id, worker_id):
                         self.lost.set()
                         return
             except SQLAlchemyError:
@@ -100,7 +103,10 @@ def process_job(
             saved = False
             try:
                 with sessions() as db:
-                    saved = job_service.complete_job(db, job.id, worker_id, record)
+                    # The AI analysis is queued in the same transaction, so a completed
+                    # media job never lacks its analysis row.
+                    extra = [VideoAnalysis(video_id=job.video_id)] if settings.analysis_enabled else []
+                    saved = job_service.complete_job(db, job.id, worker_id, record, extra=extra)
             finally:
                 if not saved:
                     shutil.rmtree(final, ignore_errors=True)
@@ -125,6 +131,95 @@ def process_job(
                 )
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+
+
+def process_analysis(
+    sessions: sessionmaker[Session], settings: Settings, tools, row: VideoAnalysis,
+    worker_id: str, stop: threading.Event, models=None,
+) -> None:
+    """Run the AI analysis of one claimed video and record the outcome."""
+    from app.ml.analysis import run_analysis
+
+    video_id = row.video_id
+    stage = "starting"
+
+    def on_stage(name: str) -> None:
+        nonlocal stage
+        stage = name
+        with sessions() as db:
+            if not analysis_service.set_stage(db, video_id, worker_id, name):
+                raise Cancelled
+
+    with _Heartbeat(sessions, settings, video_id, worker_id,
+                    beat=analysis_service.heartbeat) as heartbeat:
+        def cancel() -> bool:
+            return stop.is_set() or heartbeat.lost.is_set()
+
+        media_dir = staging = final = None
+        try:
+            with sessions() as db:
+                video = db.get(Video, video_id)
+                media = db.get(VideoMedia, video_id)
+                if video is None or media is None:
+                    raise Cancelled  # deleted meanwhile, or never processed
+                source = settings.data_path / video.storage_key
+                media_dir = settings.data_path / media.artifacts_key
+                facts = {"duration_seconds": media.duration_seconds, "has_audio": media.has_audio}
+            if not source.is_file():
+                raise MediaError("The video file is gone. Upload it again.")
+            for old in media_dir.glob(".analysis-tmp-*"):
+                shutil.rmtree(old, ignore_errors=True)
+            staging = media_dir / f".analysis-tmp-{uuid.uuid4().hex[:12]}"
+            result = run_analysis(
+                settings=settings, tools=tools, video=source, media_dir=media_dir, media=facts,
+                out_dir=staging, on_stage=on_stage, cancel=cancel, models=models,
+            )
+            final = media_dir / "analysis"
+            shutil.rmtree(final, ignore_errors=True)
+            staging.replace(final)
+            saved = False
+            try:
+                with sessions() as db:
+                    saved = analysis_service.complete(
+                        db, video_id, worker_id,
+                        artifacts_key=final.relative_to(settings.data_path).as_posix(), **result)
+            finally:
+                if not saved:
+                    shutil.rmtree(final, ignore_errors=True)
+            if saved:
+                logger.info("Analysis of video %s completed", video_id)
+        except Cancelled:
+            if stop.is_set():
+                with sessions() as db:
+                    analysis_service.release(db, video_id, worker_id)
+                logger.info("Analysis %s queued again because the worker is stopping", video_id)
+        except MediaError as error:
+            logger.warning("Analysis %s failed at %s: %s", video_id, stage, error)
+            with sessions() as db:
+                analysis_service.fail(db, video_id, worker_id, stage, str(error))
+        except Exception as error:
+            logger.exception("Analysis %s hit an unexpected error at %s", video_id, stage)
+            detail = getattr(error, "strerror", None) or type(error).__name__
+            with sessions() as db:
+                analysis_service.retry_or_fail(
+                    db, settings, video_id, worker_id, stage, f"Analysis error: {detail}.")
+        finally:
+            if staging is not None:
+                shutil.rmtree(staging, ignore_errors=True)
+
+
+def run_next_analysis(
+    sessions: sessionmaker[Session], settings: Settings, tools, worker_id: str,
+    stop: threading.Event, models=None,
+) -> str | None:
+    """Claim and run one queued analysis. Returns the video id, or None if none is queued."""
+    with sessions() as db:
+        row = analysis_service.claim_next(db, settings, worker_id)
+    if row is None:
+        return None
+    logger.info("Analysis of video %s claimed (attempt %s)", row.video_id, row.attempts)
+    process_analysis(sessions, settings, tools, row, worker_id, stop, models)
+    return row.video_id
 
 
 def _remove_unrecorded_results(sessions, settings: Settings, video_id: str, root: Path) -> None:
@@ -205,14 +300,25 @@ def run(external_stop=None) -> int:
     threading.Thread(target=keep_alive, daemon=True).start()
     worker_id = new_worker_id()
     logger.info("Ready (FFmpeg %s)", tools.version)
+    analysis_ready = settings.analysis_enabled and availability.available()
+    if settings.analysis_enabled and not analysis_ready:
+        logger.warning("AI libraries missing (%s): analyses stay queued. See README.md.",
+                       ", ".join(availability.missing_libraries()))
     while not stop.is_set():
+        analysed = None
         try:
             job_id = run_next_job(SessionLocal, settings, tools, worker_id, stop)
+            if job_id is None and analysis_ready:
+                analysed = run_next_analysis(SessionLocal, settings, tools, worker_id, stop)
+            if job_id is None and analysed is None:
+                video_service.purge_pending_deletions(settings)
         except SQLAlchemyError:
             logger.exception("Database error; trying again.")
             job_id = None
-        # Pause when idle, and after a job that was queued again, so retries are spaced out.
-        if job_id is None or _is_queued(job_id):
+        # Pause when idle, and after work that was queued again, so retries are spaced out.
+        if (job_id is None and analysed is None) or (job_id and _is_queued(job_id)) or (
+            analysed and _analysis_queued(analysed)
+        ):
             stop.wait(settings.worker_poll_interval_seconds)
     logger.info("Stopped")
     return 0
@@ -222,6 +328,16 @@ def _is_queued(job_id: str) -> bool:
     try:
         with SessionLocal() as db:
             return db.scalar(select(Job.status).where(Job.id == job_id)) == "queued"
+    except SQLAlchemyError:
+        return True
+
+
+def _analysis_queued(video_id: str) -> bool:
+    try:
+        with SessionLocal() as db:
+            return db.scalar(
+                select(VideoAnalysis.status).where(VideoAnalysis.video_id == video_id)
+            ) == "queued"
     except SQLAlchemyError:
         return True
 

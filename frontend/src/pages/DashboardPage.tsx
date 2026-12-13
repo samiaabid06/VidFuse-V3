@@ -13,8 +13,8 @@ export function DashboardPage() {
         <div className="hero-copy">
           <h1>Long videos, cut to the moments that matter</h1>
           <p className="lead">
-            VidFuse-V3 is being built to read a video's frames, sound and words together, then produce a short
-            highlight clip and a written summary.
+            VidFuse-V3 reads a video's frames, sound and words together, then produces a transcript, a written
+            summary, the important moments and a short highlight clip.
           </p>
           <a className="button" href="#summarize">
             Summarize a video

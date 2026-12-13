@@ -4,6 +4,7 @@ Every state change is one conditional UPDATE, so two processes can never both
 win the same transition. The worker (app/worker.py) uses the worker functions.
 """
 
+from collections.abc import Sequence
 from datetime import timedelta
 
 from sqlalchemy import func, select, update
@@ -107,8 +108,11 @@ def set_stage(db: Session, job_id: str, worker_id: str, stage: str) -> bool:
     return _update(db, _held_by(job_id, worker_id), stage=stage, heartbeat_at=utc_now())
 
 
-def complete_job(db: Session, job_id: str, worker_id: str, result: Base | None = None) -> bool:
-    """Mark the job completed and save its result in one transaction.
+def complete_job(
+    db: Session, job_id: str, worker_id: str, result: Base | None = None,
+    extra: Sequence[Base] = (),
+) -> bool:
+    """Mark the job completed and save its result (and any `extra` rows) in one transaction.
 
     Nothing is saved if this worker no longer owns the job."""
     updated = db.execute(
@@ -122,6 +126,8 @@ def complete_job(db: Session, job_id: str, worker_id: str, result: Base | None =
         return False
     if result is not None:
         db.merge(result)
+    for row in extra:
+        db.merge(row)
     db.commit()
     db.expire_all()
     return True

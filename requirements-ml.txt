@@ -3,8 +3,9 @@
 #   pip install -r requirements.txt -r requirements-ml.txt
 # The backend worker needs these too (it runs inference); the API server alone does not.
 # torch from PyPI on Windows is the CPU build. For an NVIDIA GPU see README.md.
-# Phase 5 uses only numpy, opencv-python-headless and scenedetect-headless (see README).
-# The other packages are not yet used: verified for resolution only, not for behaviour.
+# Media processing uses numpy, opencv-python-headless and scenedetect-headless.
+# AI analysis, training and evaluation use all the others (see README, 'AI analysis').
+# Verified installable together on Python 3.12 (Linux, 2026-12-12). Not yet verified on Windows.
 
 torch==2.15.0
 torchvision==0.29.2
@@ -16,4 +17,4 @@ opencv-python-headless==5.1.0.95
 scenedetect-headless==0.7.4
 numpy==2.5.5
 scipy==1.18.1
-h5py==3.16.0
+pillow==13.0.0

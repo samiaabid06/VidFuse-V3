@@ -5,6 +5,7 @@
   videos: '/api/v1/videos',
   uploadLimits: '/api/v1/videos/limits',
   jobs: '/api/v1/jobs',
+  analysisCapabilities: '/api/v1/analysis/capabilities',
 } as const;
 
 export const LOGIN_ENCODING: 'json' | 'form' = 'json';

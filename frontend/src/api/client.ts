@@ -40,6 +40,7 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
     throw new ApiError(UNREACHABLE, 0);
   }
 
+  if (response.status === 204) return undefined as T; // success with no body (for example DELETE)
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok) throw new ApiError(describe(body, response.status), response.status);
   if (body === null) throw new ApiError('The server sent an unreadable response.', response.status);

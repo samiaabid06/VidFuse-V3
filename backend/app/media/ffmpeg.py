@@ -189,3 +189,61 @@ def sample_frames(
     return Sampled(
         [round(t, 3) for t in times["pick"]], len(times["all"]), max(times["all"])
     )
+
+
+def extract_audio(
+    tools: Tools, video: Path, wav: Path, sample_rate: int, timeout: float, cancel: CancelCheck
+) -> None:
+    """Decode the first audio track to a mono 16-bit WAV at `sample_rate`."""
+    folder = wav.parent
+    code, _, log = _run(
+        [tools.ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error", "-y",
+         "-protocol_whitelist", "file", "-f", _DEMUXERS[video.suffix], "-i", str(video.resolve()),
+         "-map", "0:a:0", "-vn", "-sn", "-ac", "1", "-ar", str(sample_rate),
+         "-c:a", "pcm_s16le", "-f", "wav", wav.name],
+        folder, timeout, cancel,
+    )
+    text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+    for leftover in (folder / "command.out", folder / "command.log"):
+        leftover.unlink(missing_ok=True)
+    if "No space left on device" in text:
+        raise OSError("No space left on device")
+    if code != 0 or not wav.is_file() or wav.stat().st_size < 100:
+        raise MediaError("The audio track could not be decoded.")
+
+
+def render_highlight(
+    tools: Tools, video: Path, output: Path, clips: list[tuple[float, float]], has_audio: bool,
+    timeout: float, cancel: CancelCheck,
+) -> None:
+    """Cut `clips` (start, end seconds) out of `video` and join them into one H.264/AAC MP4.
+
+    The filter graph goes through a script file, so the number of clips cannot overflow the
+    command line (a real limit on Windows)."""
+    folder = output.parent
+    lines = []
+    for i, (start, end) in enumerate(clips):
+        lines.append(f"[0:v:0]trim=start={start:.3f}:end={end:.3f},setpts=PTS-STARTPTS[v{i}]")
+        if has_audio:
+            lines.append(f"[0:a:0]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS[a{i}]")
+    joined = "".join(f"[v{i}]" + (f"[a{i}]" if has_audio else "") for i in range(len(clips)))
+    audio = ":a=1" if has_audio else ":a=0"
+    lines.append(f"{joined}concat=n={len(clips)}:v=1{audio}[vc]" + ("[ac]" if has_audio else ""))
+    lines.append("[vc]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[vo]")
+    script = folder / "highlight.filter"
+    script.write_text(";\n".join(lines), encoding="utf-8")
+    args = [tools.ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error", "-y",
+            "-protocol_whitelist", "file", "-f", _DEMUXERS[video.suffix], "-i", str(video.resolve()),
+            "-filter_complex_script", script.name, "-map", "[vo]"]
+    if has_audio:
+        args += ["-map", "[ac]", "-c:a", "aac", "-b:a", "128k"]
+    args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-movflags", "+faststart",
+             output.name]
+    code, _, log = _run(args, folder, timeout, cancel)
+    text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+    for leftover in (script, folder / "command.out", folder / "command.log"):
+        leftover.unlink(missing_ok=True)
+    if "No space left on device" in text:
+        raise OSError("No space left on device")
+    if code != 0 or not output.is_file() or output.stat().st_size < 100:
+        raise MediaError("The highlight video could not be created.")
