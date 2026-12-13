@@ -176,7 +176,15 @@ def process_analysis(
             )
             final = media_dir / "analysis"
             shutil.rmtree(final, ignore_errors=True)
-            staging.replace(final)
+            try:
+                staging.replace(final)
+            except PermissionError:
+                # Windows may temporarily block directory renames.
+                # Copy the completed artifacts as a fallback.
+                if final.exists():
+                    shutil.rmtree(final)
+                shutil.copytree(staging, final)
+                shutil.rmtree(staging, ignore_errors=True)
             saved = False
             try:
                 with sessions() as db:

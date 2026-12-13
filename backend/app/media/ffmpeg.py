@@ -234,7 +234,7 @@ def render_highlight(
     script.write_text(";\n".join(lines), encoding="utf-8")
     args = [tools.ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error", "-y",
             "-protocol_whitelist", "file", "-f", _DEMUXERS[video.suffix], "-i", str(video.resolve()),
-            "-filter_complex_script", script.name, "-map", "[vo]"]
+            "-/filter_complex", script.name, "-map", "[vo]"]
     if has_audio:
         args += ["-map", "[ac]", "-c:a", "aac", "-b:a", "128k"]
     args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-movflags", "+faststart",
@@ -246,4 +246,8 @@ def render_highlight(
     if "No space left on device" in text:
         raise OSError("No space left on device")
     if code != 0 or not output.is_file() or output.stat().st_size < 100:
-        raise MediaError("The highlight video could not be created.")
+        detail = text.strip()[-1800:]
+        message = "The highlight video could not be created."
+        if detail:
+            message += f" FFmpeg diagnostic: {detail}"
+        raise MediaError(message)
