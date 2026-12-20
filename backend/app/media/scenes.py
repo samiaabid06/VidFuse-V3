@@ -43,6 +43,9 @@ def detect_scenes(
     finally:
         finished.set()
         watcher.join()
+        close = getattr(stream, "close", None)
+        if callable(close):
+            close()
     if cancel():
         raise Cancelled
     if timed_out:

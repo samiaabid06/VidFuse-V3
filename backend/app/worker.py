@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings, get_settings
 from app.db.session import SessionLocal
 from app.media.errors import Cancelled, MediaError
+from app.media.promote import promote_directory
 from app.ml import availability
 from app.models import Job, Video, VideoAnalysis, VideoMedia
 from app.services import analysis_service, job_service, video_service, worker_status
@@ -94,7 +95,7 @@ def process_job(
             _remove_unrecorded_results(sessions, settings, job.video_id, root)
             metadata = process_video(tools, settings, video, staging, on_stage, cancel)
             final = root / f"run-{uuid.uuid4().hex[:12]}"
-            staging.replace(final)
+            promote_directory(staging, final)
             record = VideoMedia(
                 video_id=job.video_id,
                 artifacts_key=final.relative_to(settings.data_path).as_posix(),
@@ -167,24 +168,16 @@ def process_analysis(
                 facts = {"duration_seconds": media.duration_seconds, "has_audio": media.has_audio}
             if not source.is_file():
                 raise MediaError("The video file is gone. Upload it again.")
-            for old in media_dir.glob(".analysis-tmp-*"):
-                shutil.rmtree(old, ignore_errors=True)
+            for leftover in (*media_dir.glob(".analysis-tmp-*"),
+                             *media_dir.glob("analysis.old-*")):
+                shutil.rmtree(leftover, ignore_errors=True)
             staging = media_dir / f".analysis-tmp-{uuid.uuid4().hex[:12]}"
             result = run_analysis(
                 settings=settings, tools=tools, video=source, media_dir=media_dir, media=facts,
                 out_dir=staging, on_stage=on_stage, cancel=cancel, models=models,
             )
             final = media_dir / "analysis"
-            shutil.rmtree(final, ignore_errors=True)
-            try:
-                staging.replace(final)
-            except PermissionError:
-                # Windows may temporarily block directory renames.
-                # Copy the completed artifacts as a fallback.
-                if final.exists():
-                    shutil.rmtree(final)
-                shutil.copytree(staging, final)
-                shutil.rmtree(staging, ignore_errors=True)
+            promote_directory(staging, final)
             saved = False
             try:
                 with sessions() as db:
@@ -318,6 +311,13 @@ def run(external_stop=None) -> int:
             job_id = run_next_job(SessionLocal, settings, tools, worker_id, stop)
             if job_id is None and analysis_ready:
                 analysed = run_next_analysis(SessionLocal, settings, tools, worker_id, stop)
+            if job_id is None and settings.analysis_enabled and not analysis_ready:
+                with SessionLocal() as db:
+                    analysis_service.fail_queued_unavailable(
+                        db, "AI analysis is not available on this server (missing libraries: "
+                        + ", ".join(availability.missing_libraries())
+                        + "). Install requirements-ml.txt, restart the worker, then use "
+                        "Retry analysis.")
             if job_id is None and analysed is None:
                 video_service.purge_pending_deletions(settings)
         except SQLAlchemyError:

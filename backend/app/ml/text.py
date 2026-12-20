@@ -3,6 +3,7 @@
 import numpy as np
 
 from app.media.errors import MediaError
+from app.ml.devices import free_gpu_memory
 from app.ml.grid import overlap_matrix
 
 
@@ -18,10 +19,14 @@ def embed_texts(texts: list[str], model_name: str, device: str) -> np.ndarray:
             "is downloaded from the Hugging Face hub, so check the internet connection, then use "
             "Retry analysis. See 'Model downloads' in the README."
         ) from error
-    return np.asarray(
-        model.encode(texts, normalize_embeddings=True, show_progress_bar=False),
-        dtype=np.float32,
-    )
+    try:
+        return np.asarray(
+            model.encode(texts, normalize_embeddings=True, show_progress_bar=False),
+            dtype=np.float32,
+        )
+    finally:
+        del model
+        free_gpu_memory()
 
 
 def align_text(

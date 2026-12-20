@@ -156,6 +156,23 @@ def train(cfg: TrainConfig, records: list[VideoRecord], signature: dict, log=pri
     return {"output_dir": str(out), "evaluation": evaluation}
 
 
+def _cross_validate(cfg: TrainConfig, records, signature: dict) -> int:
+    """Every fold in turn (each video is tested exactly once). Reports the mean over folds."""
+    out, folds = Path(cfg.output_dir), []
+    for k in range(cfg.n_folds):
+        fold_cfg = TrainConfig(**{**asdict(cfg), "fold": k, "output_dir": str(out / f"fold{k}")})
+        folds.append(train(fold_cfg, records, signature)["evaluation"])
+    summary = {"config": asdict(cfg), "n_folds": cfg.n_folds}
+    for name in ("model", "heuristic_baseline", "random_baseline"):
+        summary[name] = {key: float(np.mean([f[name][key] for f in folds]))
+                         for key in ("f_score_mean", "precision_mean", "recall_mean",
+                                     "temporal_coverage_mean")}
+    (out / "cv_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps({k: summary[k] for k in ("model", "heuristic_baseline", "random_baseline")},
+                     indent=2))
+    return 0
+
+
 def _snapshot(model: TemporalFusionModel, cfg: ModelConfig, norm: checkpoint.Normalizer) -> dict:
     """An in-memory checkpoint, so validation uses exactly the code path inference uses."""
     return {
@@ -170,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
     from app.ml import features
 
     parser = argparse.ArgumentParser(description="Train the temporal fusion model.")
+    parser.add_argument("--all-folds", action="store_true",
+                        help="train and test every fold; writes cv_summary.json in --output-dir")
     parser.add_argument("--config", type=Path, help="JSON file with any TrainConfig fields")
     defaults = TrainConfig()
     for f in fields(TrainConfig):
@@ -178,7 +197,8 @@ def main(argv: list[str] | None = None) -> int:
     values = asdict(defaults)
     if args.config:
         values.update(json.loads(args.config.read_text(encoding="utf-8")))
-    values.update({k: v for k, v in vars(args).items() if k != "config" and v is not None})
+    values.update({k: v for k, v in vars(args).items()
+                   if k not in ("config", "all_folds") and v is not None})
     cfg = TrainConfig(**values)
     if not cfg.features_dir or not cfg.output_dir:
         parser.error("--features-dir and --output-dir are required")
@@ -187,6 +207,8 @@ def main(argv: list[str] | None = None) -> int:
     signature = features.signature(get_settings(), features.library_versions())
     records = load_records(Path(cfg.features_dir), cfg.dataset)
     try:
+        if args.all_folds:
+            return _cross_validate(cfg, records, signature)
         summary = train(cfg, records, signature)
     except ValueError as error:
         print(f"ERROR: {error}", file=sys.stderr)

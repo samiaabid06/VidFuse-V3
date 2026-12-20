@@ -43,6 +43,19 @@ def requeue_failed(db: Session, user_id: int, video_id: str) -> bool:
 
 # ---------- worker side ----------
 
+def fail_queued_unavailable(db: Session, message: str) -> int:
+    """No worker can run analyses (AI libraries missing): mark queued analyses failed with a
+    clear reason, so they do not stay 'queued' forever. The owner can use Retry later."""
+    result = db.execute(
+        update(VideoAnalysis).where(VideoAnalysis.status == S.QUEUED).values(
+            status=S.FAILED, stage="unavailable", error_message=message[:_MAX_ERROR_LENGTH],
+            finished_at=utc_now())
+        .execution_options(synchronize_session=False))
+    db.commit()
+    db.expire_all()
+    return result.rowcount
+
+
 def recover_stale(db: Session, settings: Settings) -> None:
     cutoff = utc_now() - timedelta(seconds=settings.job_stale_after_seconds)
     stale = [VideoAnalysis.status == S.PROCESSING, VideoAnalysis.heartbeat_at < cutoff]

@@ -9,6 +9,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.media.promote import remove_file, replace_path
 from app.models import Job, Video, VideoAnalysis, VideoMedia
 from app.models.video import new_id
 from app.services import video_validation as validation
@@ -67,7 +68,9 @@ async def store_upload(
             raise validation.InvalidVideoError(
                 f"The video is too long. The limit is {settings.max_video_duration_seconds} seconds."
             )
-        partial_path.replace(final_path)
+        # ffprobe has just read this file; on Windows its handle can outlive the
+        # process by a moment, which would otherwise fail the upload.
+        replace_path(partial_path, final_path)
 
         video = Video(
             id=video_id,
@@ -155,13 +158,20 @@ def remove_files(settings: Settings, keys: list[str]) -> None:
 
 
 def purge_pending_deletions(settings: Settings) -> int:
-    """Retry files that could not be removed earlier. Returns how many are still pending."""
+    """Retry files that could not be removed earlier. Returns how many are still pending.
+
+    Never raises: this runs in the worker's main loop, where an unreadable or briefly locked
+    list must not be able to stop the worker."""
     list_file = settings.data_path / _PENDING_FILE
     try:
         keys = list_file.read_text(encoding="utf-8").split()
     except OSError:
         return 0
-    list_file.unlink(missing_ok=True)
+    if not remove_file(list_file):
+        # The list itself is still held. Leave it where it is and retry the whole purge on the
+        # next pass, rather than deleting the same files twice or losing the list.
+        logger.warning("The pending-deletion list is still in use; retrying on the next pass.")
+        return len(set(keys))
     remove_files(settings, sorted(set(keys)))
     try:
         return len(list_file.read_text(encoding="utf-8").split())

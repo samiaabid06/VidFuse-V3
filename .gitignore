@@ -35,8 +35,10 @@ data/
 *.npy
 *.npz
 
-# Logs, editors, OS
+# Logs, editors, OS, editor backups
 *.log
+*.bak
+*.orig
 .vscode/
 .idea/
 .DS_Store

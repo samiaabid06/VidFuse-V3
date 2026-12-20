@@ -111,6 +111,32 @@ def test_video_without_audio_has_no_transcript_and_says_so(tmp_path, data_dir, s
     assert json.loads((tmp_path / "out" / "transcript.json").read_text())["segments"] == []
 
 
+def test_speech_outside_the_chosen_moments_says_why_there_is_no_summary(
+    tmp_path, data_dir, clip
+):
+    """Speech was recognised but none of it was kept, so the summary must explain itself
+    instead of coming back empty with no reason."""
+    settings, tools, meta = media_for(clip, tmp_path / "media", data_dir)
+    far_away = [{"start": 100.0, "end": 103.0, "text": "Spoken long after this video ends."}]
+    result = analysis.run_analysis(
+        settings=settings, tools=tools, video=clip, media_dir=tmp_path / "media", media=meta,
+        out_dir=tmp_path / "out", on_stage=lambda _s: None, cancel=never,
+        models=FakeModels(segments=far_away))
+    assert result["transcript_status"] == "ok" and result["summary_text"] is None
+    assert "no speech to summarise" in result["summary_note"]
+    assert result["moments"] and (tmp_path / "out" / "highlight.mp4").is_file()
+
+
+def test_a_sentence_counts_when_most_of_it_was_kept():
+    """Whisper sentences are often longer than one clip; demanding full containment would
+    throw away the speech of a video that has plenty."""
+    inside = analysis._seconds_inside
+    assert inside({"start": 2.0, "end": 4.0}, [(0.0, 3.0)]) == 1.0
+    assert inside({"start": 2.0, "end": 4.0}, [(0.0, 3.0), (3.5, 9.0)]) == 1.5
+    assert inside({"start": 5.0, "end": 6.0}, [(0.0, 3.0)]) == 0.0
+    assert inside({"start": 1.0, "end": 2.0}, [(0.0, 9.0)]) == 1.0
+
+
 def test_video_with_audio_but_no_speech(tmp_path, data_dir, clip):
     settings, tools, meta = media_for(clip, tmp_path / "media", data_dir)
     result = analysis.run_analysis(

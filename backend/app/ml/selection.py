@@ -54,9 +54,47 @@ def knapsack(values: list[float], weights: list[int], capacity: int) -> list[int
     return sorted(chosen)
 
 
+def _segment_vectors(segments, visual, visual_mask):
+    """Mean unit visual embedding of each segment, or None where it has no frame."""
+    vectors = []
+    for a, b in segments:
+        ok = visual_mask[a: b + 1]
+        if not ok.any():
+            vectors.append(None)
+            continue
+        v = visual[a: b + 1][ok].mean(0)
+        vectors.append(v / max(float(np.linalg.norm(v)), 1e-9))
+    return vectors
+
+
+def _chosen_without_repeats(values, weights, capacity, vectors, threshold):
+    """Knapsack that avoids picking near-duplicate segments: whenever two chosen segments look
+    almost the same (cosine similarity above `threshold`), the lower-valued one is excluded
+    and the choice is made again."""
+    banned: set[int] = set()
+    while True:
+        allowed = [i for i in range(len(values)) if i not in banned]
+        picked = [allowed[j] for j in knapsack(
+            [values[i] for i in allowed], [weights[i] for i in allowed], capacity)]
+        repeat = None
+        for x in range(len(picked)):
+            for y in range(x + 1, len(picked)):
+                i, j = picked[x], picked[y]
+                if vectors[i] is not None and vectors[j] is not None and \
+                        float(vectors[i] @ vectors[j]) > threshold:
+                    repeat = i if values[i] < values[j] else j
+                    break
+            if repeat is not None:
+                break
+        if repeat is None:
+            return picked
+        banned.add(repeat)
+
+
 def select_clips(
     scores: np.ndarray, segments: list[tuple[int, int]], ratio: float, min_seconds: float,
-    step: float,
+    step: float, visual: np.ndarray | None = None, visual_mask: np.ndarray | None = None,
+    redundancy_threshold: float = 0.97,
 ) -> list[tuple[int, int]]:
     """Choose segments that fit in `ratio` of the video and maximise total score; adjacent
     chosen segments are merged into one clip. Returns inclusive bin ranges in time order."""
@@ -66,6 +104,14 @@ def select_clips(
     weights = [b - a + 1 for a, b in segments]
     values = [float(scores[a: b + 1].sum()) for a, b in segments]
     chosen = knapsack(values, weights, capacity)
+    if visual is not None and visual_mask is not None and len(chosen) > 1:
+        varied = _chosen_without_repeats(
+            values, weights, capacity, _segment_vectors(segments, visual, visual_mask),
+            redundancy_threshold)
+        # A visually uniform video (for example one speaker, one shot) cannot avoid repeats:
+        # keep the plain choice unless the varied one still fills most of the same length.
+        if sum(weights[i] for i in varied) * 4 >= sum(weights[i] for i in chosen) * 3:
+            chosen = varied
     if not chosen:  # every segment is longer than the budget: take the best window instead
         best = max(range(0, n_bins - capacity + 1), key=lambda s: scores[s: s + capacity].sum())
         return [(best, best + capacity - 1)]
@@ -77,6 +123,55 @@ def select_clips(
         else:
             clips.append((a, b))
     return clips
+
+
+
+def align_clips_to_speech(
+    clips: list[tuple[int, int]], speech_segments: list[dict],
+    step: float, duration: float, max_adjustment: float = 2.0,
+    max_total_seconds: float | None = None,
+) -> list[tuple[int, int]]:
+    """Snap clip edges to nearby Whisper segment boundaries without large expansions."""
+    aligned = []
+    for first, last in clips:
+        start = first * step
+        end = min((last + 1) * step, duration)
+
+        starts_inside = [
+            s for s in speech_segments
+            if s["start"] < start < s["end"]
+            and start - s["start"] <= max_adjustment
+        ]
+        ends_inside = [
+            s for s in speech_segments
+            if s["start"] < end < s["end"]
+            and s["end"] - end <= max_adjustment
+        ]
+
+        if starts_inside:
+            start = min(s["start"] for s in starts_inside)
+        if ends_inside:
+            end = max(s["end"] for s in ends_inside)
+
+        first = max(0, int(np.floor(start / step)))
+        last = min(int(np.ceil(duration / step)) - 1, int(np.ceil(end / step)) - 1)
+        if last >= first:
+            aligned.append((first, last))
+
+    merged = []
+    for first, last in sorted(aligned):
+        if merged and first <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    if max_total_seconds is not None:
+        aligned_duration = sum(
+            end - start for start, end in clip_times(merged, step, duration)
+        )
+        if aligned_duration > max_total_seconds + 1e-6:
+            return clips
+
+    return merged
 
 
 def clip_times(clips: list[tuple[int, int]], step: float, duration: float) -> list[tuple[float, float]]:

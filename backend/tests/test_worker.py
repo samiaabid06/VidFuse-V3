@@ -17,7 +17,7 @@ from sqlalchemy import select, update
 from app import worker
 from app.core.config import get_settings
 from app.db.session import create_session_factory
-from app.media import pipeline
+from app.media import pipeline, promote
 from app.media.errors import Cancelled, MediaError
 from app.models import Job, VideoMedia
 from app.models.user import utc_now
@@ -116,6 +116,99 @@ def test_bad_video_fails_once_keeps_the_original_and_can_be_retried(
     assert client.post(f"/api/v1/jobs/{job_id}/retry", headers=headers).json()["status"] == "queued"
     run_one(sessions)
     assert client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()["status"] == "failed"
+
+
+def test_a_brief_lock_on_the_results_folder_does_not_lose_a_finished_job(
+    client, sessions, data_dir, clip, monkeypatch
+):
+    """Windows refuses to rename a folder while a handle inside it is still open, which can
+    outlast the work by a few milliseconds. The finished run must survive that."""
+    headers = sign_up(client)
+    job_id = queue(client, headers, clip)
+    real, blocked = os.replace, []
+
+    def locked_at_first(source, target):
+        # os.replace is a global name: hold only this job's results folder, and let every
+        # other rename in the process through untouched.
+        if len(blocked) < 3 and Path(source).name.startswith(".tmp-"):
+            blocked.append(source)
+            raise PermissionError(5, "Access is denied", str(source))
+        return real(source, target)
+
+    monkeypatch.setattr(promote, "RETRY_DELAYS", (0.01, 0.01, 0.01, 0.01))
+    monkeypatch.setattr(promote.os, "replace", locked_at_first)
+    assert run_one(sessions) == job_id
+
+    job = client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()
+    assert (job["status"], job["attempts"], job["error_message"]) == ("completed", 1, None)
+    assert len(blocked) == 3  # the rename really was refused before it went through
+    assert len([p for p in result_files(data_dir) if p.suffix == ".jpg"]) == 6
+    assert not list((data_dir / "processed").rglob(".tmp-*"))
+
+
+def test_a_lasting_lock_is_reported_and_retried_without_leaking_paths(
+    client, sessions, data_dir, clip, monkeypatch
+):
+    """A lock that never clears is a real failure: it is retried, then reported, and the
+    internal folder name never reaches the owner."""
+    headers = sign_up(client)
+    job_id = queue(client, headers, clip)
+
+    real = os.replace
+
+    def always_locked(source, target):
+        # Only the results folder is held: os.replace is a global name, and everything else
+        # in the process must keep working while this test runs.
+        if Path(source).name.startswith(".tmp-"):
+            raise PermissionError(5, "Access is denied", str(source))
+        return real(source, target)
+
+    monkeypatch.setattr(promote, "RETRY_DELAYS", (0.01, 0.01))
+    monkeypatch.setattr(promote.os, "replace", always_locked)
+    for attempt, status in [(1, "queued"), (2, "queued"), (3, "failed")]:
+        run_one(sessions)
+        job = client.get(f"/api/v1/jobs/{job_id}", headers=headers).json()
+        assert (job["attempts"], job["status"], job["stage"]) == (attempt, status, "saving")
+        assert job["error_message"] == "Processing error: Access is denied."
+        assert str(data_dir) not in job["error_message"]
+        assert result_files(data_dir) == []  # a partial run is never kept
+    assert len(originals(data_dir)) == 1
+
+
+def test_promoting_a_folder_keeps_the_previous_results_if_it_cannot_be_done(tmp_path, monkeypatch):
+    """Nothing is deleted until the new folder is in place."""
+    final, staging = tmp_path / "analysis", tmp_path / ".tmp"
+    final.mkdir()
+    (final / "old.txt").write_text("previous")
+    staging.mkdir()
+    (staging / "new.txt").write_text("fresh")
+
+    real = os.replace
+
+    def refuse_the_new_folder(source, target):
+        if Path(source) == staging:
+            raise PermissionError(5, "Access is denied", str(source))
+        return real(source, target)  # moving the old folder aside, and back again
+
+    monkeypatch.setattr(promote, "RETRY_DELAYS", (0.01,))
+    monkeypatch.setattr(promote.os, "replace", refuse_the_new_folder)
+
+    with pytest.raises(PermissionError):
+        promote.promote_directory(staging, final)
+    assert (final / "old.txt").read_text() == "previous"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".tmp", "analysis"]
+
+
+def test_promoting_a_folder_replaces_the_previous_results(tmp_path):
+    final, staging = tmp_path / "analysis", tmp_path / ".tmp"
+    final.mkdir()
+    (final / "old.txt").write_text("previous")
+    staging.mkdir()
+    (staging / "new.txt").write_text("fresh")
+
+    promote.promote_directory(staging, final)
+    assert (final / "new.txt").read_text() == "fresh" and not (final / "old.txt").exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["analysis"]
 
 
 def test_unexpected_errors_are_retried_then_fail(client, sessions, data_dir, clip, monkeypatch):

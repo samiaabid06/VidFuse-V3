@@ -6,7 +6,15 @@ VidFuse is a video analysis platform that combines visual, audio, and speech inf
 
 The project is built with open-source technologies and is being developed as a final-year B.Tech Computer Science and Engineering project.
 
-> **Project status:** The application, authentication, upload workflow, background processing, and analysis interfaces are implemented. The real pretrained-model pipeline is now being prepared for end-to-end validation on Windows. No custom fusion model has been trained and no benchmark results are claimed.
+> **Project status.** The full pipeline is implemented and covered by an automated test suite:
+> authentication, upload and validation, background processing, scene detection, visual, audio and
+> speech feature extraction, temporal scoring, moment selection, highlight rendering and the result
+> interfaces. A temporal-fusion model has been trained and cross-validated on SumMe; see
+> [Results on SumMe](#results-on-summe) and [RESEARCH-REPORT.md](RESEARCH-REPORT.md) for the figures,
+> the protocol and its limitations. The repository does not ship model weights or a checkpoint, so a
+> fresh installation scores with the labelled unsupervised heuristic until one is trained or
+> installed. Analysis of a real uploaded video with real pretrained weights has not yet been recorded
+> as a verified end-to-end run; see [Current Limitations](#current-limitations).
 
 ## Overview
 
@@ -72,6 +80,11 @@ VidFuse supports two scoring paths:
 - **Temporal fusion model:** A PyTorch temporal model that combines visual, audio, and text representations. It is used only when a compatible trained checkpoint is available.
 - **Unsupervised heuristic:** Used when no trained checkpoint is available. It combines available signals from the actual extracted features and identifies the method in the result.
 
+Checkpoints are not committed, so a fresh clone starts on the heuristic. To enable the model path,
+train a checkpoint or copy one to `data/checkpoints/vidfuse.pt`, or point `CHECKPOINT_PATH` at it.
+Every analysis records which method produced it, and a checkpoint whose feature signature does not
+match the installed extractors is rejected with an explicit error rather than used silently.
+
 The heuristic is not a trained model. Results produced with it must not be described as predictions from a trained deep-learning model.
 
 The text summary is extractive: it selects sentences from the transcript rather than generating new claims. If the video has no usable speech, the system does not invent a text summary.
@@ -118,7 +131,10 @@ React + TypeScript frontend
                     +-- Summary, keyframes and highlight rendering
 ```
 
-The worker runs separately from request handling. By default, the backend starts a worker process automatically. Jobs are stored in the database so that queued work can be recovered after a restart.
+The worker runs separately from request handling. By default, the backend starts a worker process
+automatically. Jobs are stored in the database so that queued work can be recovered after a restart.
+Each run writes its artifacts to a staging directory that is renamed into place only once the work is
+complete, so an interrupted or failed run is never mistaken for a finished one.
 
 ## Getting Started
 
@@ -126,7 +142,7 @@ The worker runs separately from request handling. By default, the backend starts
 
 - Python 3.12
 - Node.js 22.22.2 or newer
-- FFmpeg and ffprobe 6.0 or newer, available on `PATH`
+- FFmpeg and ffprobe 6.0 or newer, available on `PATH` (development and testing used 9.0.2)
 - Git
 - Internet access for the first download of pretrained model weights
 - An NVIDIA GPU is optional. CPU execution is also supported, although it may be slower.
@@ -319,30 +335,90 @@ npm test
 npm run build
 ```
 
-The automated test suite uses isolated test databases and temporary storage. ML tests use test doubles or synthetic inputs for selected model components; passing these tests does not prove that every real pretrained model has completed an end-to-end analysis.
+The backend suite covers authentication and user isolation, upload validation, the job and analysis
+lifecycle including retries and cancellation, media processing, selection and alignment, the API
+schemas, and the filesystem behaviour of the worker. The frontend suite covers the upload flow, every
+job and analysis state, polling, playback, transcript and summary rendering, retry and delete.
 
-Local environment checks have confirmed that the installed PyTorch build can detect an NVIDIA GeForce RTX 2050 and that the OpenCLIP, librosa, OpenCV, faster-whisper, and Sentence Transformers Python imports succeed.
+The automated test suite uses isolated test databases and temporary storage. ML tests use test
+doubles or synthetic inputs for selected model components; passing these tests does not prove that
+every real pretrained model has completed an end-to-end analysis.
+
+Local environment checks have confirmed that the installed PyTorch build can detect an NVIDIA
+GeForce RTX 2050, that the OpenCLIP, librosa, OpenCV, faster-whisper and Sentence Transformers
+imports succeed, and that the installed extractor versions match the signature recorded in the
+trained checkpoint.
 
 **End-to-end validation with real pretrained weights and a real uploaded video is still required.** Record the operating system, dependency versions, video characteristics, model settings, and actual outcome when that validation is completed.
 
 ## Dataset Preparation and Model Training
 
-Training is an offline workflow. It does not run automatically when a user uploads a video.
+Training is an offline, optional workflow. Uploading a video never starts training, and the
+application does not need a checkpoint: without one it uses the labelled unsupervised heuristic.
 
-The repository includes utilities for preparing features, training the temporal-fusion model, evaluating a checkpoint, and running inference. TVSum and SumMe are supported as dataset preparation targets.
+### Datasets, attribution and terms
 
-Before downloading or using either dataset:
+| Dataset | Source | Citation |
+|---|---|---|
+| **TVSum** (primary) | https://github.com/yalesong/tvsum , download page http://people.csail.mit.edu/yalesong/tvsum/ | Song, Vallmitjana, Stent, Jaimes. *TVSum: Summarizing Web Videos Using Titles.* CVPR 2015. |
+| **SumMe** (secondary) | https://data.vision.ee.ethz.ch/cvl/SumMe/SumMe.zip | Gygli, Grabner, Riemenschneider, Van Gool. *Creating Summaries from User Videos.* ECCV 2014. |
 
-- Read and follow the dataset provider's terms.
-- Keep downloaded datasets out of source control.
-- Do not redistribute dataset videos unless the applicable terms permit it.
-- Use the same feature extractors and settings for training and inference.
+Read each provider's terms before downloading. The datasets are for research use, are never
+committed (`data/` is git-ignored) and their videos must not be redistributed unless the terms allow it.
+Nothing is downloaded at application start-up.
 
-The training and evaluation workflow is documented in the source modules under `backend/app/ml/`. No real dataset training run or benchmark result is currently claimed. Any future reported metric should include the dataset, split, configuration, evaluation protocol, and date.
+### Windows PowerShell commands (from the repository root, `.venv` active)
+
+```powershell
+# SumMe: downloads and extracts to data\datasets\summe
+powershell -ExecutionPolicy Bypass -File scripts\download_datasets.ps1 -Dataset summe
+# TVSum: prints the official links; download ydata-tvsum50-v1_1.zip yourself, then extract it:
+powershell -ExecutionPolicy Bypass -File scripts\download_datasets.ps1 -Dataset tvsum
+Expand-Archive data\datasets\ydata-tvsum50-v1_1.zip -DestinationPath data\datasets\tvsum -Force
+
+# Prepare features (same OpenCLIP / librosa / faster-whisper / Sentence-Transformers pipeline as the app)
+cd backend
+python -m app.ml.prepare_dataset --dataset tvsum --root ..\data\datasets\tvsum --output-dir ..\data\features\tvsum --convert-unsupported
+# Train and evaluate every fold (5-fold, video-level splits, seed 12345)
+python -m app.ml.train --dataset tvsum --features-dir ..\data\features\tvsum --output-dir ..\data\runs\tvsum --all-folds
+# Evaluate one checkpoint on the test split of its fold
+python -m app.ml.evaluate --checkpoint ..\data\runs\tvsum\fold0\vidfuse.pt --features-dir ..\data\features\tvsum --dataset tvsum --split-file ..\data\runs\tvsum\fold0\splits.json --output ..\data\runs\tvsum\fold0\eval.json
+```
+`scripts\run_experiment.ps1 -Dataset tvsum` runs preparation and cross-validated training in one go.
+To use a trained model in the app, copy a fold's `vidfuse.pt` to `data\checkpoints\vidfuse.pt` (or set `CHECKPOINT_PATH`).
+
+### Evaluation protocol
+Video-level k-fold (train / validation / test never share a video); the best epoch is chosen on
+validation F-score. Summaries are chosen by 0/1 knapsack under a 15 % budget on a 1-second grid.
+Reported per dataset (never mixed): F-score, precision, recall, temporal coverage, and for TVSum
+Kendall tau / Spearman rho; TVSum averages over annotators, SumMe takes the best annotator.
+The model is compared with the heuristic and a random baseline in `results.json` / `cv_summary.json`.
+Segments come from PySceneDetect (not KTS) and F-score is computed on a 1-second grid, so numbers
+must not be compared directly with published papers.
+
+### Results on SumMe
+A temporal-fusion model has been trained on SumMe (25 videos) under video-level 5-fold
+cross-validation (seed 12345, budget ratio 0.15). Mean test F-score 0.4056, against 0.3393 for
+the unsupervised heuristic and 0.3612 for a random baseline scored under an identical selection
+rule. `data/checkpoints/vidfuse.pt` is fold 4's checkpoint (its own test F-score is 0.4155).
+Per-fold figures, the methodology and the limitations of these numbers are in
+[RESEARCH-REPORT.md](RESEARCH-REPORT.md); **no benchmark competitiveness is claimed**, and the
+protocol differs from published work, so the scores are not directly comparable with papers.
+
+## Reliability Safeguards
+
+- A highlight is verified with ffprobe (H.264, AAC when the source has audio, and a duration matching the chosen moments) before an analysis is marked completed.
+- Results are promoted into place by renaming a completed staging directory, so partial output is never published under the final name. Transient filesystem locks during that rename are retried within a bounded, logged window; anything that outlives it is reported and the job is retried.
+- Near-duplicate moments are suppressed by a visual-similarity check over the selected segments.
+- A checkpoint whose feature signature does not match the installed extractors is rejected with an explicit error.
+- When the ML libraries are missing, queued analyses fail with that reason instead of staying queued indefinitely. Install `requirements-ml.txt` and use Retry analysis.
+- FFmpeg 6.x and later are supported for rendering; the filter-graph syntax change introduced in FFmpeg 7 is handled. Testing used 9.0.2.
+- API error messages do not expose internal filesystem paths; the underlying exception is logged for debugging.
 
 ## Current Limitations
 
-- No custom temporal-fusion checkpoint has been trained yet. Without one, the application uses its labelled unsupervised heuristic.
+- The trained checkpoint was fitted on 25 SumMe videos; its advantage over the unsupervised heuristic is small and not consistent across folds (see RESEARCH-REPORT.md). Without a checkpoint the application uses its labelled unsupervised heuristic and says so.
+- SumMe's videos are short and largely speech-free, while the application targets lecture video: the scorer is evaluated on a different domain from the one it is demonstrated on.
 - The text summary is extractive, not abstractive.
 - Speech transcription can contain errors, especially with background noise, music, or accents.
 - A video without usable speech does not receive an invented transcript or text summary.
@@ -351,6 +427,7 @@ The training and evaluation workflow is documented in the source modules under `
 - Local development currently uses SQLite. Production database behaviour must be validated separately.
 - Production deployment, persistent object storage, and production worker infrastructure are not configured yet.
 - Real-browser playback and a complete real-video analysis run must be verified before release.
+- A visually uniform video (one speaker, one fixed shot) cannot avoid near-duplicate moments and keeps its full budget.
 
 ## Security Notes
 
@@ -386,6 +463,7 @@ VidFuse-V3/
 ├── data/                 # Local runtime data (not committed)
 ├── .env.example          # Environment template
 ├── ENV-CONTRACT.md       # Configuration and engineering contract
+├── RESEARCH-REPORT.md    # Methodology, experiments, results and limitations
 ├── requirements.txt      # Backend dependencies
 └── requirements-ml.txt   # ML and media dependencies
 ```

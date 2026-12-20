@@ -18,3 +18,9 @@ scenedetect-headless==0.7.4
 numpy==2.5.5
 scipy==1.18.1
 pillow==13.0.0
+
+# faster-whisper compatibility and Windows CUDA runtime DLLs.
+av==14.2.0
+nvidia-cublas-cu12; platform_system == "Windows"
+nvidia-cuda-runtime-cu12; platform_system == "Windows"
+nvidia-cudnn-cu12; platform_system == "Windows"

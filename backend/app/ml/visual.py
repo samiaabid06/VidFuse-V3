@@ -7,6 +7,7 @@ import numpy as np
 
 from app.core.config import Settings
 from app.media.errors import CancelCheck, Cancelled, MediaError
+from app.ml.devices import free_gpu_memory
 from app.ml.grid import time_to_bin
 
 _BATCH = 32
@@ -35,11 +36,19 @@ def extract_visual(
     settings: Settings, media_dir: Path, n_bins: int, device: str, cancel: CancelCheck,
     loader=load_clip,
 ) -> tuple[np.ndarray, np.ndarray]:
+    frames = json.loads((media_dir / "frames.json").read_text(encoding="utf-8"))
+    model, preprocess = loader(settings, device)
+    try:
+        return _embed_frames(model, preprocess, settings, frames, media_dir, n_bins, device, cancel)
+    finally:  # only one large model on the GPU at a time
+        del model
+        free_gpu_memory()
+
+
+def _embed_frames(model, preprocess, settings, frames, media_dir, n_bins, device, cancel):
     import torch
     from PIL import Image
 
-    frames = json.loads((media_dir / "frames.json").read_text(encoding="utf-8"))
-    model, preprocess = loader(settings, device)
     step = settings.frame_sample_interval_seconds
     bins = [time_to_bin(f["time"], step) for f in frames]
     out: np.ndarray | None = None

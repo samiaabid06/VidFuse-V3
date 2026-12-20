@@ -13,7 +13,6 @@ from app.media.errors import CancelCheck, Cancelled, MediaError
 
 # Only read local files, and only with the demuxer that matches the accepted type, so a
 # crafted upload cannot make FFmpeg open other files or network addresses.
-_DEMUXERS = {".mp4": "mov", ".mov": "mov", ".webm": "matroska", ".mkv": "matroska"}
 _SHOWINFO = re.compile(r"showinfo@(all|pick) @ [^\]]*\] n:\s*\d+ pts:\s*\S+\s+pts_time:\s*(\S+)")
 
 
@@ -109,8 +108,7 @@ def _number(value) -> float | None:
 
 def probe(tools: Tools, video: Path, folder: Path, timeout: float, cancel: CancelCheck) -> Probe:
     code, out, _ = _run(
-        [tools.ffprobe, "-v", "error", "-protocol_whitelist", "file",
-         "-f", _DEMUXERS[video.suffix], "-print_format", "json", "-show_format", "-show_streams",
+        [tools.ffprobe, "-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_format", "-show_streams",
          str(video.resolve())],
         folder, timeout, cancel,
     )
@@ -167,19 +165,17 @@ def sample_frames(
     )
     code, _, log = _run(
         [tools.ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info", "-xerror",
-         "-protocol_whitelist", "file", "-f", _DEMUXERS[video.suffix], "-i", str(video.resolve()),
+         "-protocol_whitelist", "file", "-i", str(video.resolve()),
          "-map", "0:v:0", "-an", "-sn", "-t", str(max_seconds), "-vf", filters,
          "-fps_mode", "vfr", "-q:v", "3", "-start_number", "0", "%06d.jpg"],
         folder, timeout, cancel,
     )
     times: dict[str, list[float]] = {"all": [], "pick": []}
     out_of_space = False
-    with log.open(encoding="utf-8", errors="replace") as lines:
-        for line in lines:
-            out_of_space = out_of_space or "No space left on device" in line
-            found = _SHOWINFO.search(line)
-            if found:
-                times[found[1]].append(_number(found[2]) or 0.0)
+    content = log.read_text(encoding="utf-8", errors="replace")
+    out_of_space = "No space left on device" in content
+    for found in _SHOWINFO.finditer(content):
+        times[found[1]].append(_number(found[2]) or 0.0)
     if out_of_space:
         raise OSError("No space left on device")  # not the video's fault; worth retrying
     if code != 0 or not times["pick"]:
@@ -198,7 +194,7 @@ def extract_audio(
     folder = wav.parent
     code, _, log = _run(
         [tools.ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error", "-y",
-         "-protocol_whitelist", "file", "-f", _DEMUXERS[video.suffix], "-i", str(video.resolve()),
+         "-protocol_whitelist", "file", "-i", str(video.resolve()),
          "-map", "0:a:0", "-vn", "-sn", "-ac", "1", "-ar", str(sample_rate),
          "-c:a", "pcm_s16le", "-f", "wav", wav.name],
         folder, timeout, cancel,
@@ -232,15 +228,22 @@ def render_highlight(
     lines.append("[vc]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[vo]")
     script = folder / "highlight.filter"
     script.write_text(";\n".join(lines), encoding="utf-8")
-    args = [tools.ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error", "-y",
-            "-protocol_whitelist", "file", "-f", _DEMUXERS[video.suffix], "-i", str(video.resolve()),
-            "-/filter_complex", script.name, "-map", "[vo]"]
-    if has_audio:
-        args += ["-map", "[ac]", "-c:a", "aac", "-b:a", "128k"]
-    args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-movflags", "+faststart",
-             output.name]
-    code, _, log = _run(args, folder, timeout, cancel)
+    def build(script_option: str) -> list[str]:
+        args = [tools.ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error", "-y",
+                "-protocol_whitelist", "file", "-i",
+                str(video.resolve()), script_option, script.name, "-map", "[vo]"]
+        if has_audio:
+            args += ["-map", "[ac]", "-c:a", "aac", "-b:a", "128k"]
+        return args + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                       "-movflags", "+faststart", output.name]
+
+    # FFmpeg 7+ reads the graph with "-/filter_complex"; older versions only know
+    # "-filter_complex_script". Try the new form first and fall back on "unrecognized option".
+    code, _, log = _run(build("-/filter_complex"), folder, timeout, cancel)
     text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+    if code != 0 and "Unrecognized option" in text:
+        code, _, log = _run(build("-filter_complex_script"), folder, timeout, cancel)
+        text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
     for leftover in (script, folder / "command.out", folder / "command.log"):
         leftover.unlink(missing_ok=True)
     if "No space left on device" in text:
@@ -251,3 +254,31 @@ def render_highlight(
         if detail:
             message += f" FFmpeg diagnostic: {detail}"
         raise MediaError(message)
+
+
+def verify_highlight(
+    tools: Tools, output: Path, expected_seconds: float, has_audio: bool, timeout: float,
+    cancel: CancelCheck,
+) -> None:
+    """Check the rendered highlight with ffprobe: H.264 video, AAC audio when the source has
+    audio, and a duration close to the sum of the selected clips. A broken file is an error,
+    never a 'completed' result."""
+    try:
+        info = probe(tools, output, output.parent, timeout, cancel)
+    except MediaError:
+        output.unlink(missing_ok=True)
+        raise MediaError("The highlight video was created but is not readable.") from None
+    finally:
+        for leftover in (output.parent / "command.out", output.parent / "command.log"):
+            leftover.unlink(missing_ok=True)
+    problems = []
+    if info.video_codec != "h264":
+        problems.append(f"video codec {info.video_codec}")
+    if has_audio and info.audio_codec != "aac":
+        problems.append("audio is not AAC")
+    if info.duration is None or info.duration <= 0 or \
+            abs(info.duration - expected_seconds) > max(1.5, 0.1 * expected_seconds):
+        problems.append("its duration does not match the selected moments")
+    if problems:
+        output.unlink(missing_ok=True)
+        raise MediaError("The highlight video failed its check (" + "; ".join(problems) + ").")

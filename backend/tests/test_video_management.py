@@ -13,6 +13,7 @@ from app.core.config import get_settings
 from app.core.security import create_access_token, create_asset_token
 from app.db.session import create_session_factory
 from app.models import Job, Video, VideoAnalysis, VideoMedia
+from app.media import promote
 from app.services import job_service, video_service
 from app.services.file_access import safe_data_path
 from media_samples import three_scenes
@@ -244,6 +245,35 @@ def test_files_that_cannot_be_removed_are_retried_later(client, db_session, data
         assert (data_dir / key).exists()
         assert key in (data_dir / "pending-deletions.txt").read_text().split()
         assert video_service.purge_pending_deletions(get_settings()) == 1  # still locked
+    assert video_service.purge_pending_deletions(get_settings()) == 0
+    assert not (data_dir / key).exists()
+
+
+def test_a_locked_deletion_list_defers_instead_of_stopping_the_worker(
+    client, db_session, data_dir, clip, monkeypatch
+):
+    """purge_pending_deletions runs in the worker's main loop, which only handles database
+    errors. If the list file itself is briefly held, it must defer, not raise."""
+    alice = sign_up(client)
+    _job, vid = make(client, alice, clip)
+    key = db_session.scalar(select(Video.storage_key))
+    real_unlink = type(data_dir).unlink
+
+    def locked(self, *args, **kwargs):
+        if self.name in ("pending-deletions.txt",) or self.name.endswith(".mp4"):
+            raise PermissionError(32, "in use")
+        return real_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as held:
+        held.setattr(type(data_dir), "unlink", locked)
+        assert client.delete(f"/api/v1/videos/{vid}", headers=alice).status_code == 204
+        list_file = data_dir / "pending-deletions.txt"
+        assert key in list_file.read_text().split()
+
+        held.setattr(promote, "RETRY_DELAYS", (0.01, 0.01))
+        assert video_service.purge_pending_deletions(get_settings()) == 1  # deferred, not raised
+        assert list_file.exists() and key in list_file.read_text().split()  # nothing was lost
+
     assert video_service.purge_pending_deletions(get_settings()) == 0
     assert not (data_dir / key).exists()
 

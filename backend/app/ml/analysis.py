@@ -27,6 +27,14 @@ def format_time(seconds: float) -> str:
         else f"{seconds // 60:02d}:{seconds % 60:02d}"
 
 
+def _seconds_inside(segment: dict, intervals: list[tuple[float, float]]) -> float:
+    """How many seconds of one speech segment lie inside `intervals` (which do not overlap)."""
+    return sum(
+        max(0.0, min(segment["end"], end) - max(segment["start"], start))
+        for start, end in intervals
+    )
+
+
 def run_analysis(
     *, settings: Settings, tools: ffmpeg.Tools, video: Path, media_dir: Path, media: dict,
     out_dir: Path, on_stage: Callable[[str], None], cancel: CancelCheck, models=None,
@@ -53,6 +61,8 @@ def run_analysis(
             f"Speech recognition failed ({transcript.get('error', 'error')}); "
             "the analysis continued without a transcript."
         )
+    if not fs.visual_mask.any() and not fs.audio_mask.any():
+        raise MediaError("No usable visual or audio signal could be extracted from this video.")
     if not fs.visual_mask.all():
         warnings.append(f"{int((~fs.visual_mask).sum())} time bins have no video frame.")
 
@@ -64,6 +74,7 @@ def run_analysis(
         try:
             loaded = predictor_loader(ckpt_file, fs.signature, device)
         except checkpoint.CheckpointError as error:
+            # ENV-CONTRACT.md section H: an extractor mismatch is an error, never a silent switch.
             raise MediaError(str(error)) from error
         result = scoring.model_scores(fs, loaded.predictor())
         model_info = {"training": loaded.info["training"], "evaluation": loaded.info["evaluation"],
@@ -83,7 +94,15 @@ def run_analysis(
         [(s["start"], s["end"]) for s in scenes], n_bins, step,
         settings.segment_max_seconds, settings.highlight_min_seconds)
     clips = selection.select_clips(
-        result.scores, pieces, settings.summary_budget_ratio, settings.highlight_min_seconds, step)
+        result.scores, pieces, settings.summary_budget_ratio, settings.highlight_min_seconds, step,
+        visual=fs.visual, visual_mask=fs.visual_mask)
+    clips = selection.align_clips_to_speech(
+        clips, segments, step, duration,
+        max_total_seconds=max(
+            settings.summary_budget_ratio * duration,
+            settings.highlight_min_seconds,
+        ),
+    )
     times = selection.clip_times(clips, step, duration)
     frames = json.loads((media_dir / "frames.json").read_text(encoding="utf-8"))
     (out_dir / "keyframes").mkdir(exist_ok=True)
@@ -101,9 +120,24 @@ def run_analysis(
     on_stage("summary")
     summary_text, note = None, None
     if segments:
-        texts = [s["text"] for s in segments]
-        summary_text, _ = summary.extractive_summary(
-            texts, seg_embeddings, settings.summary_max_sentences)
+        # The summary describes the highlight, not the whole video, so only the speech that was
+        # kept counts. A sentence counts when most of it is inside a chosen moment: Whisper
+        # segments are often longer than one clip, and asking for whole sentences to fit would
+        # leave videos with plenty of speech without any summary at all.
+        selected_indices = [
+            i for i, segment in enumerate(segments)
+            if _seconds_inside(segment, times) >= 0.5 * max(segment["end"] - segment["start"], 1e-6)
+        ]
+        if selected_indices:
+            texts = [segments[i]["text"] for i in selected_indices]
+            embeddings = seg_embeddings[selected_indices]
+            summary_text, _ = summary.extractive_summary(
+                texts, embeddings, settings.summary_max_sentences)
+        if not summary_text:
+            # Speech was recognised, but none of it belongs to the chosen moments. Say so
+            # rather than show an empty summary with no explanation.
+            note = ("The chosen moments contain no speech to summarise, so there is no text "
+                    "summary. The full transcript of the video is still available.")
     elif transcript["status"] == "no_audio":
         note = "This video has no audio track, so there is no transcript or text summary."
     elif transcript["status"] == "failed":
@@ -114,6 +148,8 @@ def run_analysis(
     on_stage("highlight")
     ffmpeg.render_highlight(tools, video, out_dir / "highlight.mp4", times, media["has_audio"],
                             settings.media_command_timeout_seconds, cancel)
+    ffmpeg.verify_highlight(tools, out_dir / "highlight.mp4", sum(e - s for s, e in times),
+                            media["has_audio"], settings.media_command_timeout_seconds, cancel)
 
     on_stage("saving")
     (out_dir / "transcript.json").write_text(json.dumps(

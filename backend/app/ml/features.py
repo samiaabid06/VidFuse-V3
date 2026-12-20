@@ -3,6 +3,7 @@ training. Every modality carries an explicit boolean mask: missing data is maske
 replaced by made-up values (ENV-CONTRACT.md, section H)."""
 
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +12,9 @@ import numpy as np
 
 from app.core.config import Settings
 from app.media.errors import CancelCheck
+from app.media.promote import remove_file
+
+logger = logging.getLogger("vidfuse.ml")
 
 AUDIO_FEATURES = ("rms_db", "onset_strength", "spectral_centroid_hz", "zero_crossing_rate",
                   "spectral_flatness")
@@ -84,6 +88,21 @@ def load_features(path: Path) -> FeatureSet:
     return fs
 
 
+def sanitize(fs: FeatureSet) -> int:
+    """Make every stored number finite. A row containing NaN or Inf is masked as missing
+    (never repaired with invented values) and its numbers are zeroed. Returns how many rows
+    were masked, so the caller can report it."""
+    masked = 0
+    for name in ("visual", "audio", "text"):
+        array, mask = getattr(fs, name), getattr(fs, f"{name}_mask")
+        bad = ~np.isfinite(array).all(axis=1)
+        if bad.any():
+            masked += int((bad & mask).sum())
+            array[bad] = 0.0
+            mask[bad] = False
+    return masked
+
+
 def speech_coverage(segments: list[dict], step: float, n_bins: int) -> np.ndarray:
     """Fraction (0 to 1) of every bin during which someone is speaking."""
     from app.ml.grid import overlap_matrix
@@ -125,7 +144,11 @@ def extract_features(
             transcript = models.speech(wav, settings, device, cancel)
         else:
             transcript = {"status": "no_speech", "language": None, "segments": []}
-        wav.unlink(missing_ok=True)
+        # librosa and the speech recogniser have both finished with the file, but on
+        # Windows the handle can take a moment to be released, and the work folder
+        # cannot be renamed into place while anything inside it is still open.
+        if not remove_file(wav):
+            logger.warning("The temporary audio file is still in use: %s", wav.name)
 
     segments = transcript["segments"]
     t_feats, t_mask = models.text_dim_zeros(settings, n_bins)
@@ -137,6 +160,7 @@ def extract_features(
     fs = FeatureSet(step, v_feats, v_mask, a_feats, a_mask, t_feats, t_mask,
                     signature(settings, models.versions()))
     fs.check_shapes()
+    sanitize(fs)
     return fs, transcript, seg_embeddings
 
 

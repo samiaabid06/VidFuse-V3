@@ -163,6 +163,28 @@ def test_clip_times_never_pass_the_video_end():
     assert selection.clip_times([(8, 9)], 1.0, 9.4) == [(8.0, 9.4)]
 
 
+def test_speech_alignment_snaps_boundaries_within_budget():
+    clips = [(2, 3)]
+    speech = [{"start": 1.2, "end": 4.8, "text": "A spoken sentence."}]
+
+    aligned = selection.align_clips_to_speech(
+        clips, speech, step=1.0, duration=10.0, max_total_seconds=6.0
+    )
+
+    assert selection.clip_times(aligned, 1.0, 10.0) == [(1.0, 5.0)]
+
+
+def test_speech_alignment_reverts_when_expansion_exceeds_budget():
+    clips = [(2, 3)]
+    speech = [{"start": 1.2, "end": 4.8, "text": "A spoken sentence."}]
+
+    aligned = selection.align_clips_to_speech(
+        clips, speech, step=1.0, duration=10.0, max_total_seconds=3.9
+    )
+
+    assert aligned == clips
+
+
 # ---------- summary ----------
 
 def test_summary_uses_only_real_sentences_in_time_order():

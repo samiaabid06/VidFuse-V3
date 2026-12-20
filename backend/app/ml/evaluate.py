@@ -32,6 +32,13 @@ def f_score(predicted: np.ndarray, reference: np.ndarray) -> float:
     return 2 * precision * recall / (precision + recall)
 
 
+def precision_recall(predicted: np.ndarray, reference: np.ndarray) -> tuple[float, float]:
+    overlap = float((predicted & reference).sum())
+    if overlap == 0:
+        return 0.0, 0.0
+    return overlap / predicted.sum(), overlap / reference.sum()
+
+
 def summary_mask(scores: np.ndarray, segments, ratio: float, min_seconds: float, step: float):
     clips = selection.select_clips(scores, segments, ratio, min_seconds, step)
     mask = np.zeros(len(scores), dtype=bool)
@@ -51,8 +58,16 @@ def evaluate_record(scores: np.ndarray, record: VideoRecord, ratio: float, min_s
     step = record.features.step
     predicted = summary_mask(scores, record.segments, ratio, min_seconds, step)
     f_values = [f_score(predicted, ref) for ref in record.user_summaries]
+    pr = [precision_recall(predicted, ref) for ref in record.user_summaries]
+    if record.dataset == "tvsum":  # mean over annotators
+        precision, recall = float(np.mean([p for p, _ in pr])), float(np.mean([r for _, r in pr]))
+    else:  # SumMe: the annotator with the best F-score
+        precision, recall = pr[int(np.argmax(f_values))]
     out = {"video_id": record.video_id,
-           "f_score": float(np.mean(f_values) if record.dataset == "tvsum" else np.max(f_values))}
+           "f_score": float(np.mean(f_values) if record.dataset == "tvsum" else np.max(f_values)),
+           "precision": float(precision), "recall": float(recall),
+           # share of the video's timeline that the predicted summary covers
+           "temporal_coverage": float(predicted.mean())}
     if record.dataset == "tvsum":
         taus, rhos = [], []
         for user in record.user_scores:
@@ -74,6 +89,9 @@ def evaluate_records(records: list[VideoRecord], scorer, ratio: float, min_secon
                  for r in records]
     result = {"dataset": dataset, "n_videos": len(per_video), "budget_ratio": ratio,
               "f_score_mean": float(np.mean([v["f_score"] for v in per_video])),
+              "precision_mean": float(np.mean([v["precision"] for v in per_video])),
+              "recall_mean": float(np.mean([v["recall"] for v in per_video])),
+              "temporal_coverage_mean": float(np.mean([v["temporal_coverage"] for v in per_video])),
               "per_video": per_video}
     if dataset == "tvsum":
         for key in ("kendall_tau", "spearman_rho"):
@@ -144,8 +162,10 @@ def main(argv: list[str] | None = None) -> int:
                                             settings.highlight_min_seconds),
     }
     for name in ("model", "heuristic_baseline", "random_baseline"):
-        print(f"{name}: F-score {results[name]['f_score_mean']:.4f} "
-              f"over {results[name]['n_videos']} videos")
+        r = results[name]
+        print(f"{name}: F-score {r['f_score_mean']:.4f}  precision {r['precision_mean']:.4f}  "
+              f"recall {r['recall_mean']:.4f}  coverage {r['temporal_coverage_mean']:.3f}  "
+              f"over {r['n_videos']} videos")
     if args.output:
         args.output.write_text(json.dumps(results, indent=2), encoding="utf-8")
     return 0
