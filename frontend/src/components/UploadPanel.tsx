@@ -7,7 +7,8 @@ import { readToken } from '../auth/tokenStorage';
 import { formatSize } from '../format';
 import { Alert } from './Alert';
 
-// What to send when the browser does not know a file's type (common for .mkv on Windows).
+// Sent instead of the browser's own answer, which on Windows comes from the registry and can be
+// empty or unusual (such as video/x-m4v for an .mp4). The server checks the file's contents.
 const MIME_BY_EXTENSION: Record<string, string> = {
   '.mp4': 'video/mp4',
   '.mov': 'video/quicktime',
@@ -71,11 +72,10 @@ export function UploadPanel({ onUploaded }: { onUploaded: () => void }) {
       if (problem) return setPhase({ step: 'idle', error: problem });
       if (controller.signal.aborted) return setPhase({ step: 'idle' });
 
-      const type = file.type && file.type !== 'application/octet-stream' ? file.type : MIME_BY_EXTENSION[extensionOf(file.name)];
       await uploadVideo(
         token,
         file,
-        type,
+        MIME_BY_EXTENSION[extensionOf(file.name)] ?? file.type,
         (fraction) => setPhase({ step: 'uploading', name: file.name, fraction }),
         controller.signal,
       );

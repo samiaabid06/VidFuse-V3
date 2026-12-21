@@ -5,6 +5,7 @@ Everything written here comes from the video itself. Output goes to `out_dir`; t
 moves that folder into place only if it still owns the job."""
 
 import json
+import logging
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -18,7 +19,9 @@ from app.ml import checkpoint, features, scoring, selection, summary
 from app.ml.devices import resolve_device
 from app.ml.grid import bin_count
 
-ANALYSIS_VERSION = "1"
+logger = logging.getLogger("vidfuse.ml")
+
+ANALYSIS_VERSION = "2"  # 2: whole-transcript summary, sentence-based highlight
 
 
 def format_time(seconds: float) -> str:
@@ -27,12 +30,18 @@ def format_time(seconds: float) -> str:
         else f"{seconds // 60:02d}:{seconds % 60:02d}"
 
 
-def _seconds_inside(segment: dict, intervals: list[tuple[float, float]]) -> float:
-    """How many seconds of one speech segment lie inside `intervals` (which do not overlap)."""
-    return sum(
-        max(0.0, min(segment["end"], end) - max(segment["start"], start))
-        for start, end in intervals
-    )
+def _speech_inside(segments: list[dict], embeddings, duration: float):
+    """The transcript lines that lie inside the video, with their embeddings.
+
+    Speech recognition can end the last line a moment after the video does, or (rarely) place
+    a line completely outside it; the saved transcript itself is not changed."""
+    kept = [i for i, s in enumerate(segments) if 0 <= s["start"] < min(s["end"], duration)]
+    inside = [{**segments[i], "end": min(segments[i]["end"], duration)} for i in kept]
+    return inside, (embeddings[kept] if kept else None)
+
+
+# Below this share of speech a video is about what is seen and heard, not what is said.
+_SPOKEN_VIDEO_SHARE = 0.25
 
 
 def run_analysis(
@@ -76,9 +85,23 @@ def run_analysis(
         except checkpoint.CheckpointError as error:
             # ENV-CONTRACT.md section H: an extractor mismatch is an error, never a silent switch.
             raise MediaError(str(error)) from error
-        result = scoring.model_scores(fs, loaded.predictor())
-        model_info = {"training": loaded.info["training"], "evaluation": loaded.info["evaluation"],
-                      "code_commit": loaded.info["code_commit"]}
+        try:
+            result = scoring.model_scores(fs, loaded.predictor())
+        except checkpoint.CheckpointError as error:
+            raise MediaError(str(error)) from error
+        except (scoring.InvalidScoresError, RuntimeError) as error:
+            # The checkpoint fits but could not score this video (for example, the GPU ran out
+            # of memory). Continue with the heuristic, and say so everywhere.
+            logger.exception("The trained model could not score this video")
+            result = scoring.heuristic_scores(
+                fs, coverage, reason="The trained model could not score this video.")
+            warnings.append(
+                f"The trained model could not score this video ({type(error).__name__}); "
+                "the unsupervised heuristic was used instead.")
+        else:
+            model_info = {"training": loaded.info["training"],
+                          "evaluation": loaded.info["evaluation"],
+                          "code_commit": loaded.info["code_commit"]}
     else:
         result = scoring.heuristic_scores(fs, coverage)
     (out_dir / "scores.json").write_text(json.dumps({
@@ -89,25 +112,52 @@ def run_analysis(
     }), encoding="utf-8")
 
     on_stage("selection")
-    scenes = json.loads((media_dir / "scenes.json").read_text(encoding="utf-8"))
-    pieces = selection.build_segments(
-        [(s["start"], s["end"]) for s in scenes], n_bins, step,
-        settings.segment_max_seconds, settings.highlight_min_seconds)
-    clips = selection.select_clips(
-        result.scores, pieces, settings.summary_budget_ratio, settings.highlight_min_seconds, step,
-        visual=fs.visual, visual_mask=fs.visual_mask)
-    clips = selection.align_clips_to_speech(
-        clips, segments, step, duration,
-        max_total_seconds=max(
-            settings.summary_budget_ratio * duration,
-            settings.highlight_min_seconds,
-        ),
-    )
-    times = selection.clip_times(clips, step, duration)
+    speech, speech_embeddings = _speech_inside(segments, seg_embeddings, duration)
+    sentences = summary.build_sentences(speech)
+    texts = [s["text"] for s in sentences]
+    vectors = content = None
+    summary_text, key_sentences = None, []
+    if sentences:
+        vectors = summary.sentence_embeddings(sentences, speech_embeddings)
+        content = summary.content_scores(texts, vectors)
+        # From the whole transcript, whatever the highlight goes on to keep.
+        summary_text, key_sentences = summary.extractive_summary(
+            texts, vectors,
+            summary.sentence_count(len(sentences), settings.summary_max_sentences))
+
+    budget = max(settings.summary_budget_ratio * duration, settings.highlight_min_seconds)
+    selection_info = {"method": "scores"}
+    spoken_seconds = sum(s["end"] - s["start"] for s in sentences)
+    if spoken_seconds >= _SPOKEN_VIDEO_SHARE * duration:
+        budget = selection.speech_budget(
+            duration, settings.summary_budget_ratio, settings.highlight_min_seconds,
+            sum(sentences[i]["end"] - sentences[i]["start"] for i in key_sentences))
+        times = selection.select_spoken_moments(
+            result.scores, sentences, content, vectors, budget, settings.highlight_min_seconds,
+            settings.segment_max_seconds, step, duration)
+        selection_info = {"method": "scores_and_transcript"}
+        scoring_note = (result.note + " Moments are whole sentences, chosen by combining these "
+                        "scores with how informative the transcript is at that point.")
+    else:
+        scenes = json.loads((media_dir / "scenes.json").read_text(encoding="utf-8"))
+        # Units of at most a third of the budget: with longer ones only a single block of a short
+        # video fits, and most of the budget is left unused.
+        pieces = selection.build_segments(
+            [(s["start"], s["end"]) for s in scenes], n_bins, step,
+            min(settings.segment_max_seconds, budget / 3), settings.highlight_min_seconds)
+        clips = selection.select_clips(
+            result.scores, pieces, settings.summary_budget_ratio, settings.highlight_min_seconds,
+            step, visual=fs.visual, visual_mask=fs.visual_mask)
+        clips = selection.align_clips_to_speech(
+            clips, speech, step, duration, max_total_seconds=budget)
+        times = selection.clip_times(clips, step, duration)
+        scoring_note = result.note
+    selection_info["budget_seconds"] = round(budget, 2)
     frames = json.loads((media_dir / "frames.json").read_text(encoding="utf-8"))
     (out_dir / "keyframes").mkdir(exist_ok=True)
     moments = []
-    for i, ((a, b), (start, end)) in enumerate(zip(clips, times)):
+    for i, (start, end) in enumerate(times):
+        a, b = selection.bins_of(start, end, step, n_bins)
         middle = (start + end) / 2
         nearest = min(frames, key=lambda f: abs(f["time"] - middle))
         shutil.copyfile(media_dir / nearest["file"], out_dir / "keyframes" / f"{i:02d}.jpg")
@@ -118,26 +168,11 @@ def run_analysis(
         })
 
     on_stage("summary")
-    summary_text, note = None, None
+    note = None
     if segments:
-        # The summary describes the highlight, not the whole video, so only the speech that was
-        # kept counts. A sentence counts when most of it is inside a chosen moment: Whisper
-        # segments are often longer than one clip, and asking for whole sentences to fit would
-        # leave videos with plenty of speech without any summary at all.
-        selected_indices = [
-            i for i, segment in enumerate(segments)
-            if _seconds_inside(segment, times) >= 0.5 * max(segment["end"] - segment["start"], 1e-6)
-        ]
-        if selected_indices:
-            texts = [segments[i]["text"] for i in selected_indices]
-            embeddings = seg_embeddings[selected_indices]
-            summary_text, _ = summary.extractive_summary(
-                texts, embeddings, settings.summary_max_sentences)
         if not summary_text:
-            # Speech was recognised, but none of it belongs to the chosen moments. Say so
-            # rather than show an empty summary with no explanation.
-            note = ("The chosen moments contain no speech to summarise, so there is no text "
-                    "summary. The full transcript of the video is still available.")
+            note = ("The transcript has no speech to summarise inside this video, so there is no "
+                    "text summary. The full transcript is still available.")
     elif transcript["status"] == "no_audio":
         note = "This video has no audio track, so there is no transcript or text summary."
     elif transcript["status"] == "failed":
@@ -163,7 +198,7 @@ def run_analysis(
         why = ", ".join(r["label"].lower() for r in m["reasons"]) or "highest-scoring segment"
         lines.append(f"{format_time(m['start'])} - {format_time(m['end'])}  "
                      f"(score {m['score']:.2f}; {why})")
-    lines += ["", f"Scoring: {result.method}. {result.note}"]
+    lines += ["", f"Scoring: {result.method}. {scoring_note}"]
     (out_dir / "summary.txt").write_text("\n".join(lines), encoding="utf-8")
 
     return {
@@ -180,6 +215,7 @@ def run_analysis(
             "whisper_model_size": settings.whisper_model_size,
             "summary_budget_ratio": settings.summary_budget_ratio,
             "segment_max_seconds": settings.segment_max_seconds,
-            "scoring_note": result.note, "model": model_info,
+            "scoring_note": scoring_note, "model": model_info,
+            "selection": selection_info,
         },
     }

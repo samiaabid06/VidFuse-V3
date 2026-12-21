@@ -5,9 +5,11 @@ import pytest
 from sqlalchemy import func, select
 from starlette.requests import ClientDisconnect
 
+from app.api import videos
 from app.core.config import get_settings
 from app.models import Job, User, Video
 from app.services import video_service
+from media_samples import run_ffmpeg
 from video_samples import matroska, mp4, quicktime_without_ftyp
 
 PASSWORD = "Correct-horse-9"
@@ -109,6 +111,67 @@ def test_invalid_files_are_rejected_and_leave_nothing_behind(
     assert response.status_code == 422
     assert message in response.json()["detail"]
     assert counts(db_session) == (0, 0) and stored_files(data_dir) == []
+
+
+@pytest.mark.parametrize("seconds", [60, 120])
+@pytest.mark.parametrize("name,mime,options", [
+    ("plain.mp4", "video/mp4", []),
+    # Written by browsers, screen recorders and streaming downloads: the header has no length,
+    # or only that of the first fragment.
+    ("recorded.mp4", "video/mp4", ["-movflags", "frag_keyframe+empty_moov"]),
+    ("first-fragment.mp4", "video/mp4", ["-movflags", "frag_keyframe"]),
+    ("recorded.webm", "video/webm", ["-live", "1"]),
+    ("recorded.mkv", "video/x-matroska", ["-live", "1"]),
+])
+def test_real_one_and_two_minute_videos_are_accepted(
+    client, tmp_path, name, mime, options, seconds
+):
+    path = tmp_path / name
+    codec = ["-c:v", "libvpx", "-deadline", "realtime"] if name.endswith("webm") else ["-g", "50"]
+    run_ffmpeg("-f", "lavfi", "-i", f"color=red:s=64x48:r=5:d={seconds}", *codec, *options, path)
+    response = upload(client, sign_up(client), name=name, mime=mime, body=path.read_bytes())
+    assert response.status_code == 201, response.text
+    assert response.json()["video"]["duration_seconds"] == pytest.approx(seconds, abs=0.5)
+
+
+def test_the_length_limit_also_applies_to_a_measured_length(
+    client, db_session, data_dir, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(get_settings(), "max_video_duration_seconds", 60)
+    path = tmp_path / "recorded.mp4"
+    run_ffmpeg("-f", "lavfi", "-i", "color=red:s=64x48:r=5:d=70", "-movflags",
+               "frag_keyframe+empty_moov", path)
+    response = upload(client, sign_up(client), body=path.read_bytes())
+    assert response.status_code == 422 and "too long" in response.json()["detail"]
+    assert counts(db_session) == (0, 0) and stored_files(data_dir) == []
+
+
+def test_a_missing_ffprobe_gives_the_ordinary_message(client, monkeypatch):
+    def missing(_path):
+        raise RuntimeError("FFmpeg was not found.")
+
+    monkeypatch.setattr(video_service.ffmpeg, "find_tools", missing)
+    response = upload(client, sign_up(client), body=mp4(seconds=0))
+    assert response.status_code == 422 and "length" in response.json()["detail"]
+
+
+def test_a_refused_upload_is_received_to_the_end_before_answering(client):
+    """Answering early resets the connection, which hides the reason from the browser."""
+    response = upload(client, sign_up(client), mime="video/x-m4v", body=bytes(512 * 1024))
+    assert response.status_code == 422 and "content type" in response.json()["detail"]
+
+    received = []
+
+    async def stream():
+        for i in range(8):
+            received.append(i)
+            yield bytes(10)
+
+    asyncio.run(videos._read_rest(stream(), 1000))
+    assert len(received) == 8
+    received.clear()
+    asyncio.run(videos._read_rest(stream(), 25))
+    assert len(received) == 3  # bounded
 
 
 def test_video_longer_than_the_configured_limit_is_rejected(client, data_dir, monkeypatch):

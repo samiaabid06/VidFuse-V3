@@ -25,6 +25,10 @@ class InvalidVideoError(Exception):
     """The message is safe to show to the user."""
 
 
+class UnknownDurationError(InvalidVideoError):
+    """The container is valid but its header does not state how long the video is."""
+
+
 def clean_filename(name: str) -> str:
     """The last path component without control characters, for display only."""
     base = name.replace("\\", "/").rsplit("/", 1)[-1]
@@ -56,7 +60,8 @@ def read_duration(path: Path, ext: str) -> float:
     except (struct.error, IndexError, ValueError, OverflowError, OSError):
         raise InvalidVideoError("The file is damaged or is not a valid video.") from None
     if duration is None or not 0 < duration < float("inf"):
-        raise InvalidVideoError("Could not read the video's length. Re-export it and try again.")
+        raise UnknownDurationError(
+            "Could not read the video's length. Re-export it and try again.")
     return duration
 
 
@@ -96,7 +101,12 @@ def _mp4_duration(file: BinaryIO, size: int, ext: str) -> float | None:
     for kind, start, end in _mp4_boxes(file, 0, size):
         if kind != b"moov":
             continue
+        children = {}
         for child, child_start, _ in _mp4_boxes(file, start, end):
+            children.setdefault(child, child_start)
+        if b"mvex" in children:
+            return None  # fragmented: this header covers the first fragment at most
+        for child, child_start in children.items():
             if child != b"mvhd":
                 continue
             file.seek(child_start)

@@ -1,4 +1,4 @@
-import type { JobStatus } from './videos';
+import type { Job, JobStatus } from './videos';
 
 export const STATUS_LABELS: Record<JobStatus, string> = {
   queued: 'Queued',
@@ -6,6 +6,17 @@ export const STATUS_LABELS: Record<JobStatus, string> = {
   completed: 'Completed',
   failed: 'Failed',
 };
+
+/**
+ * One status for a video in the list. Media processing finishes before the AI analysis does, so
+ * "Completed" is shown only when both are done.
+ */
+export function overallStatus(job: Job): { tone: JobStatus; label: string } {
+  const analysis = job.status === 'completed' ? job.analysis?.status : undefined;
+  if (analysis === 'queued' || analysis === 'processing') return { tone: 'processing', label: 'Analysing' };
+  if (analysis === 'failed') return { tone: 'failed', label: 'Analysis failed' };
+  return { tone: job.status, label: STATUS_LABELS[job.status] };
+}
 
 export const MEDIA_STAGES: Record<string, string> = {
   probe: 'Reading video details',

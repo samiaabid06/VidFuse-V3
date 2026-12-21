@@ -2,13 +2,17 @@
 
 import logging
 import shutil
+import tempfile
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.media import ffmpeg
+from app.media.errors import MediaError
 from app.media.promote import remove_file, replace_path
 from app.models import Job, Video, VideoAnalysis, VideoMedia
 from app.models.video import new_id
@@ -18,10 +22,31 @@ from app.services.file_access import safe_data_path
 logger = logging.getLogger(__name__)
 
 _WRITE_BUFFER = 1024 * 1024
+_MEASURE_TIMEOUT_SECONDS = 60
 
 
 class UploadTooLargeError(Exception):
     pass
+
+
+def _read_duration(settings: Settings, path: Path, ext: str) -> float:
+    """The length from the header or, for a valid file that does not state it there (screen and
+    browser recordings, streaming downloads), measured with ffprobe."""
+    try:
+        return validation.read_duration(path, ext)
+    except validation.UnknownDurationError:
+        try:
+            with tempfile.TemporaryDirectory(
+                    prefix="vidfuse-probe-", ignore_cleanup_errors=True) as folder:
+                duration = ffmpeg.measure_duration(
+                    ffmpeg.find_tools(settings.ffmpeg_path), path, Path(folder),
+                    _MEASURE_TIMEOUT_SECONDS, lambda: False)
+        except (MediaError, RuntimeError, OSError) as error:
+            logger.warning("Could not measure the length of an upload: %s", error)
+            duration = None
+        if not duration:
+            raise
+        return duration
 
 
 async def store_upload(
@@ -63,7 +88,7 @@ async def store_upload(
         if size == 0:
             raise validation.InvalidVideoError("The file is empty.")
 
-        duration = await run_in_threadpool(validation.read_duration, partial_path, ext)
+        duration = await run_in_threadpool(_read_duration, settings, partial_path, ext)
         if duration > settings.max_video_duration_seconds:
             raise validation.InvalidVideoError(
                 f"The video is too long. The limit is {settings.max_video_duration_seconds} seconds."

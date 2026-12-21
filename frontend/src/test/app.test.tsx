@@ -52,6 +52,32 @@ describe('routing', () => {
   });
 });
 
+describe('homepage', () => {
+  it('answers the common questions', async () => {
+    const user = open('/');
+    const question = await screen.findByText('What is the maximum video length and file size?');
+    const item = question.closest('details')!;
+    expect(item.open).toBe(false);
+    await user.click(question);
+    expect(item.open).toBe(true);
+    expect(item.textContent).toContain('15 minutes and 500 MB');
+    expect(document.querySelectorAll('#faq details')).toHaveLength(9);
+  });
+
+  it('describes the product in the footer', () => {
+    open('/');
+    const footer = screen.getByRole('contentinfo');
+    expect(footer.textContent).toContain('VidFuse — Multimodal Video Summarization and Analysis');
+    expect(document.body.textContent).not.toMatch(/b\.?tech|final-year|student|college|academic/i);
+  });
+
+  it('leads visitors to registration', async () => {
+    const user = open('/');
+    await user.click(screen.getByRole('link', { name: 'Get started' }));
+    expect(await heading('Create your account')).toBeTruthy();
+  });
+});
+
 describe('sign in', () => {
   it('validates before calling the server', async () => {
     const fetchMock = mockApi();

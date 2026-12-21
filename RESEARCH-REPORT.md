@@ -2,7 +2,7 @@
 
 A research and engineering report on a self-hosted, zero-cost system that turns an uploaded
 video into a shortened highlight video, a timestamped transcript and an extractive text
-summary of the moments it kept.
+summary of the whole video.
 
 Every number in this report was produced by the code in this repository and can be regenerated
 with the commands in Section 20. Results that were not measured are named as such.
@@ -13,22 +13,23 @@ with the commands in Section 20. Results that were not measured are named as suc
 
 VidFuse-V3 is an implemented multimodal video summarization system with a web application designed so that a
 user uploads a video and receives an automatically generated highlight reel, a transcript and a
-text summary describing the selected content when its full analysis pipeline completes successfully. The system extracts visual embeddings
+text summary of the whole video when its full analysis pipeline completes successfully. The system extracts visual embeddings
 (OpenCLIP ViT-B-32), five interpretable acoustic descriptors (librosa), and speech transcripts
 with sentence embeddings (faster-whisper and Sentence-BERT) on a shared one-second temporal
 grid. A small Transformer encoder (562,433 parameters) fuses the three modalities and predicts a
-per-second importance score; a 0/1 knapsack under an explicit duration budget selects the
-segments to keep, a redundancy filter removes visually near-duplicate segments, and the clip
-boundaries are snapped to whole spoken sentences. FFmpeg renders and then verifies the
-highlight video; a maximal-marginal-relevance extractive summarizer produces the text summary
-from only the transcript sentences that were kept.
+per-second importance score. For videos without much speech a 0/1 knapsack under an explicit
+duration budget selects the segments to keep and a redundancy filter removes visually
+near-duplicate ones; for spoken videos whole sentences are selected by combining that score with
+how informative each sentence is. FFmpeg renders and then verifies the
+highlight video; an extractive summarizer produces the text summary from the complete
+transcript.
 
 The importance model was trained and evaluated on the SumMe dataset (25 videos) under
 video-level 5-fold cross-validation with disjoint train, validation and test splits. The mean
 test F-score is **0.4056**, against **0.3393** for the project's unsupervised heuristic and
 **0.3612** for a random-score baseline evaluated under an identical selection rule. The
-improvement over the heuristic is consistent in direction but not in every fold: with five test
-videos per fold, fold-level variance is larger than the mean gap. We therefore report the model
+model beats the heuristic in four of the five folds and the random baseline in four of five: with
+five test videos per fold, fold-level variance is larger than the mean gap. We therefore report the model
 as a working, reproducible component with a measurable but statistically weak advantage, not as
 a competitive benchmark result. The evaluation protocol intentionally differs from the
 published literature (PySceneDetect segments rather than KTS, F-score on a one-second grid), so
@@ -55,7 +56,8 @@ and verification — and each of those steps can ruin an otherwise good score ve
 
 VidFuse-V3 is built around both gaps. It fuses visual, acoustic and linguistic evidence, and it
 carries the result all the way to a verified, playable highlight video with a transcript and a
-summary that describes what was kept, inside an authenticated web application. Full real-video integration validation remains pending. The application is designed to run
+summary of the whole video, inside an authenticated web application. End-to-end operation has been
+recorded on seven videos of up to two minutes (Section 22.4); broader validation remains to be done. The application is designed to run
 entirely on local, free, open-source components.
 
 ---
@@ -67,7 +69,7 @@ Given a single input video of arbitrary content, produce:
 1. a shortened video containing the most important moments, within a stated fraction of the
    original duration;
 2. a timestamped transcript of the speech it contains; and
-3. a textual summary of the content that was selected,
+3. a textual summary of the spoken content,
 
 using only locally executable, free and open-source models, on consumer hardware (a 4 GB
 laptop GPU), with no paid API, no cloud dependency, and no human supervision at inference time.
@@ -83,11 +85,10 @@ content.
 
 Three constraints shaped the project.
 
-**Cost.** A final-year project must be reproducible by its examiners and by later students
-without a budget. Every model used here is open-weight and runs locally; the only external
+**Cost.** The system must be reproducible by anyone, without a budget. Every model used here is open-weight and runs locally; the only external
 downloads are model weights fetched once from public repositories.
 
-**Honesty of output.** Generative summarizers hallucinate. A student reading a summary of a
+**Honesty of output.** Generative summarizers hallucinate. A viewer reading a summary of a
 lecture cannot tell an invented sentence from a real one. VidFuse-V3's text summary is
 *extractive by construction*: it can only ever emit sentences that the speech recognizer
 actually transcribed, in their original order. This makes the summary verifiable against the
@@ -110,7 +111,7 @@ that is where a summarization pipeline actually fails.
    unsupervised heuristic and a random baseline under an identical selection rule.
 4. Select highlight segments under an explicit duration budget while suppressing visual
    redundancy and respecting sentence boundaries.
-5. Generate an extractive text summary of the *selected* content rather than of the whole video.
+5. Generate an extractive text summary of the whole video from its complete transcript.
 6. Verify every rendered highlight before it is reported as a completed result.
 7. Keep the entire system free, local, reproducible and auditable.
 
@@ -147,7 +148,7 @@ reimplementation (Cherti et al., CVPR 2023). Speech transcription uses Whisper (
 2022) through the faster-whisper CTranslate2 runtime. Sentence embeddings use Sentence-BERT
 (Reimers and Gurevych, EMNLP 2019). Acoustic descriptors use librosa (McFee et al., SciPy 2015).
 The fusion encoder is a standard Transformer encoder (Vaswani et al., NeurIPS 2017). The
-extractive text summarizer uses maximal marginal relevance (Carbonell and Goldstein, SIGIR
+extractive text summarizer penalizes repetition in the manner of maximal marginal relevance (Carbonell and Goldstein, SIGIR
 1998).
 
 ---
@@ -158,23 +159,23 @@ The literature summarized above optimizes and reports a per-frame importance sco
 human annotations. Three gaps follow from that focus, and this project addresses each:
 
 1. **Speech is not used, and speech structure is not respected.** Visual-only scoring cannot
-   know that a cut falls in the middle of a sentence. VidFuse-V3 treats transcript sentence
-   boundaries as hard structure that selected clips are snapped to, under a budget guard that
-   reverts the alignment if it would overrun the allowed duration.
+   know that a cut falls in the middle of a sentence. VidFuse-V3 uses the transcript at
+   inference time: spoken videos are cut into whole sentences, and in other videos clip edges are
+   snapped to nearby speech boundaries unless that would overrun the allowed duration. This is
+   selection logic, not something the importance model learned (Sections 10 and 17).
 
 2. **Evaluation stops before the artefact.** Published pipelines rarely render or verify a
    video. VidFuse-V3 renders the highlight with FFmpeg and then re-probes it, rejecting any
    output whose codecs or duration do not match the selected moments; a broken render is an
    error, never a "completed" result.
 
-3. **The text summary, where present, describes the whole video.** Summarizing the complete
-   transcript contradicts the highlight: the viewer is told about content that was cut.
-   VidFuse-V3 selects only the transcript sentences that overlap the chosen moments and
-   summarizes those.
+3. **A summary limited to the highlight omits content.** An earlier version summarized only the
+   sentences inside the chosen moments. On short lectures that reduced the summary to a single
+   sentence, so it is now made from the complete transcript, independently of the highlight.
 
 This project does not claim a novel scoring architecture. Its contribution is a complete,
 honest, reproducible pipeline in which multimodal scoring, budgeted selection, speech-aware
-alignment, verified rendering and selection-faithful text summarization are integrated and
+alignment, verified rendering and extractive text summarization are integrated and
 individually testable.
 
 ---
@@ -226,7 +227,7 @@ short-lived, video-scoped link token instead of the session JWT.
 | Layer | Component | Version in this environment |
 |---|---|---|
 | Frontend | React, Vite, TypeScript, React Router | 19.3.1 / 8.4.2 / 5.9 / 7.18.7 |
-| API | FastAPI, Pydantic, Uvicorn | per `backend/requirements.txt` |
+| API | FastAPI, Pydantic, Uvicorn | 0.167.0 / 2.14.4 / 0.56.0 |
 | Persistence | SQLAlchemy, Alembic, SQLite | development default |
 | Authentication | Argon2id password hashing, HS256 JWT | 15-minute access tokens |
 | Deep learning | PyTorch | 2.15.0+cu132 |
@@ -247,7 +248,10 @@ there is no Redis or Celery.
 
 **SumMe** (Gygli et al., 2014): 25 user-generated videos with per-frame importance annotations
 from multiple annotators each. This is the only dataset on which a model was trained or
-evaluated in this project.
+evaluated in this project. Transcription was enabled during feature preparation, but none of the 25
+prepared records contains any transcript data: every text mask is empty. Preparation does not record
+whether the recognizer found no speech or failed, so the reason is unknown. The model was therefore
+trained and evaluated on visual and audio features only.
 
 **TVSum** (Song et al., 2015): the data-preparation and evaluation code supports TVSum, and the
 evaluation module additionally computes Kendall tau and Spearman rho for it, but **no TVSum
@@ -289,9 +293,10 @@ interpretable descriptors per frame (hop length 512), aggregated onto the one-se
 | `spectral_flatness` | tonal versus noise-like character |
 
 Five hand-chosen descriptors were preferred to a learned audio embedding for two reasons: they
-are cheap enough to run on CPU alongside the GPU work, and they are individually nameable, so
-the interface can tell the user *why* a moment was selected ("loud", "lots of acoustic change")
-rather than citing an opaque dimension. Audio feature statistics are normalized with the mean
+are cheap enough to run on CPU alongside the GPU work, and they are individually nameable. The
+heuristic scorer uses this to tell the user *why* a moment scored well ("Loud audio", "Sound onsets").
+The trained model's reasons are coarser: they name the modality (visual, audio or spoken content)
+whose removal lowers the score. Audio feature statistics are normalized with the mean
 and standard deviation of the **training videos only**, computed and stored in the checkpoint.
 
 A video with no audio track is handled explicitly: the audio mask is all-false, the model
@@ -360,6 +365,11 @@ speech-free videos it will meet in deployment.
 
 ## 16. Highlight Selection
 
+Two selectors share the importance scores. When speech covers at least a quarter of the video,
+whole sentences are selected (section 17). Otherwise, and in every evaluation reported here,
+the knapsack below is used. The application calls it with units of at most a third of the budget,
+because with 10-second units only one fits the budget of a one-minute video.
+
 1. **Segmentation.** Scene boundaries are cut to at most `segment_max_seconds` (10 s), so one
    long scene cannot consume the whole budget, and pieces shorter than `highlight_min_seconds`
    (2 s) are merged into their neighbour. The result covers every bin exactly once.
@@ -389,24 +399,32 @@ aligned duration is checked against `max_total_seconds`, which the pipeline sets
 budget, the function returns the original unaligned clips unchanged. Sentence completeness is
 therefore a preference, never a licence to overrun the stated duration.
 
+**Spoken videos** use `select_spoken_moments` instead. Transcript lines are joined into sentences,
+and spans without speech are candidates too. A candidate's value combines its importance score,
+scaled within the video, with the sentence's content score; the transcript counts for half when
+speech covers at least half of the video, and for less below that. Candidates are taken greedily:
+each part of the timeline first receives its best candidate, provided it says enough to be worth showing, and
+the rest of the budget goes to the highest values, with a penalty for repeating chosen speech. The transcript is used directly because the prepared SumMe records contain no transcript data
+(Section 10): the text input of the trained model never received any. The budget is `summary_budget_ratio x duration`;
+a short video may use as much as its key sentences need, up to half its length and 45 seconds.
+The weights are design choices and have not been tuned or evaluated on an annotated dataset.
+
 ---
 
 ## 18. Summary Generation
 
-The text summary describes **only the moments that were kept**. A transcript sentence counts as
-selected when at least half of its duration lies inside a chosen moment. Whole-sentence
-containment was rejected because Whisper's segments are routinely longer than a single clip:
-requiring full containment left videos with abundant speech with no summary at all.
-
-The selected sentences are summarized by maximal marginal relevance over their Sentence-BERT
-embeddings (lambda = 0.7), balancing similarity to the transcript's centroid against redundancy
-with sentences already chosen, up to `summary_max_sentences` (5). Transcripts under 40 words, or
-with no more sentences than the limit, are returned in full. Sentences are emitted in their
-original temporal order.
+The text summary describes the **complete transcript**, whatever the highlight keeps. Whisper lines
+are joined into sentences, each represented by the word-weighted mean of its lines' Sentence-BERT
+embeddings. A sentence scores by how typical it is of the transcript and by how much it says
+(distinct longer words, with names and numbers counting double). Sentences are chosen greedily,
+with a bonus for a part of the transcript not represented yet and a penalty for repetition, up to
+`2 sqrt(n) - 1` of `n` sentences (rounded up) and never more than `summary_max_sentences` (10).
+Exact repeats are used once. Transcripts under 40 words are returned in full. Sentences are
+emitted in their original temporal order.
 
 Because selection is extractive, **the summary cannot contain a sentence that was not spoken.**
 When no summary can be produced the result says why, distinguishing no audio, no speech,
-recognition failure, and speech that exists but falls outside the chosen moments.
+recognition failure, and speech whose timestamps lie outside the video.
 
 ---
 
@@ -434,7 +452,7 @@ cancellation and worker shutdown requeue a job without consuming an attempt; une
 are retried up to `job_max_attempts` (3) and then reported; error messages exposed through the
 API carry no internal filesystem paths; originals are never deleted by processing.
 
-**Component boundaries, stated precisely for assessment:**
+**What is pretrained, what is trained here, and what is not learned:**
 
 - **Pretrained, not trained here:** OpenCLIP ViT-B-32, Whisper `base`, Sentence-BERT
   `all-MiniLM-L6-v2`. These are used as frozen feature extractors.
@@ -443,7 +461,7 @@ API carry no internal filesystem paths; originals are never deleted by processin
 - **Heuristic, not learned:** the fallback unsupervised scorer used when no checkpoint is
   present, and the explanation labels shown with each moment.
 - **Inference-time algorithmic logic, not learned:** segmentation, the knapsack, redundancy
-  suppression, speech alignment, MMR summarization, rendering and verification.
+  suppression, sentence selection, speech alignment, extractive summarization, rendering and verification.
 
 ---
 
@@ -467,9 +485,9 @@ modality dropout 0.2, gradient clipping 5.0, early-stopping patience 15, evaluat
 **Reproduction** (from `backend/`, with `.venv` active):
 
 ```powershell
-python -m app.ml.prepare_dataset --dataset summe
-python -m app.ml.train --dataset summe --cross-validate
-python -m app.ml.evaluate --dataset summe --checkpoint ..\data\runs\summe\fold0\vidfuse.pt --fold 0
+python -m app.ml.prepare_dataset --dataset summe --root ..\data\datasets\summe --output-dir ..\data\features\summe --convert-unsupported
+python -m app.ml.train --dataset summe --features-dir ..\data\features\summe --output-dir ..\data\runs\summe --all-folds
+python -m app.ml.evaluate --dataset summe --checkpoint ..\data\runs\summe\fold0\vidfuse.pt --features-dir ..\data\features\summe --split-file ..\data\runs\summe\fold0\splits.json
 ```
 
 ---
@@ -520,8 +538,8 @@ published SumMe scores.**
 | 4 | 0.4155 | 0.3626 | 0.3373 | 0.6583 | 47 |
 | **Mean** | **0.4056** | **0.3393** | **0.3612** | — | — |
 
-The per-fold table is reported because it is the honest one. The model wins on three folds,
-loses to the heuristic on fold 2, and loses to random on fold 3. Fold F-scores range over
+The per-fold table is reported because it is the honest one. The model beats both baselines on three
+folds, loses to the heuristic on fold 2, and loses to random on fold 3. Fold F-scores range over
 0.334–0.460 — a spread larger than the 0.066 mean gap to the heuristic. **No significance test
 was performed, and none would be meaningful with five test videos per fold.**
 
@@ -547,6 +565,35 @@ The checkpoint's stored feature signature was checked against the installed extr
 used at inference. With it present, analyses report `scoring_method: "model"`; without it, they
 fall back to the heuristic and say so.
 
+### 22.4 Recorded end-to-end runs
+
+On 2026-12-21 seven videos were uploaded to the running application and analysed with the real
+pretrained weights and the deployed checkpoint, on the hardware and versions of Section 9.
+
+| Video | Length | Speech | Budget | Highlight | Moments |
+|---|---|---|---|---|---|
+| Lecture excerpt | 52.4 s | English | 26.2 s | 25.4 s | 3 |
+| Narrated product demo | 60.0 s | English | 30.0 s | 29.9 s | 3 |
+| Computing explainer, first 30 s | 30.0 s | English | 15.0 s | 12.7 s | 1 |
+| Product launch video, several speakers | 60.0 s | English | 30.0 s | 29.4 s | 3 |
+| Computing explainer, 2 minutes | 120.0 s | English | 45.0 s | 44.8 s | 4 |
+| Generated test pictures and tones | 34.0 s | none (`no_speech`) | 10.2 s | 9.0 s | 3 |
+| Generated test picture | 20.0 s | no audio track | 6.0 s | 6.0 s | 2 |
+
+All completed on the first attempt with `scoring_method: "model"` and no warnings. The five spoken
+videos used the sentence-based selector of Section 17; the two generated ones used the knapsack and
+correctly returned no transcript or summary. The configured `summary_budget_ratio` was 0.30, the code
+default, not the 0.15 used in evaluation; for the spoken videos the short-video allowance raised the
+budget to half of the video, or to its 45-second limit for the longest. The rendered files were re-probed
+as H.264, with AAC where the source has audio, and with the durations shown. A second upload of
+the lecture excerpt selected the same moments.
+
+These runs show that the pipeline works on real input. They say nothing about highlight quality,
+which was not rated, and do not cover videos longer than two minutes or real footage without speech.
+In the transcripts, recognition errors were visible ("rack" for "RAG", "Impot" for "Input"), and they
+appear unchanged in the summaries. Where the trained model gave a reason for a moment it named only the
+audio, in line with Limitation 8.
+
 ---
 
 ## 23. Comparison with Baselines
@@ -560,11 +607,11 @@ This reproduces the central finding of Otani et al. (CVPR 2019): under this fami
 protocols, the segment structure and the length budget, not the scores, account for most of the
 achievable F-score. Two consequences follow for this report:
 
-1. The trained model's advantage over the heuristic is **real but small**, and consistent only
-   in direction across folds.
+1. The trained model's advantage over the heuristic is **small and not consistent**: it is positive
+   on average and in four of the five folds, and reversed in fold 2.
 2. **F-score on SumMe is not sufficient evidence that this system produces good highlights.**
    The qualitative properties it enforces — budget compliance, visual non-redundancy, whole
-   sentences, verified playable output, a summary restricted to selected content — are not
+   sentences, verified playable output, a summary drawn from the whole transcript — are not
    measured by this metric at all, and no human evaluation of them has been conducted.
 
 The project therefore claims a correct, reproducible, fairly evaluated pipeline, and explicitly
@@ -589,15 +636,18 @@ does not claim benchmark competitiveness.
 7. SumMe's user videos are short, visual and largely speech-free, while the application's
    intended use is lecture video. The trained scorer is therefore evaluated on a domain
    different from the one it is demonstrated on.
+8. The prepared SumMe records contain no transcript data, so the model's text input is untrained.
+9. The sentence-based selector used for spoken videos, and the application's default budget ratio of
+   0.30, are not what the reported F-scores measure; those use the knapsack at 0.15.
 
 **System**
 
-8. The text summary is extractive; it cannot paraphrase or synthesize.
-9. Speech recognition errors propagate into the transcript and the summary.
-10. A visually uniform video cannot have its redundancy reduced and keeps its full budget.
-11. Processing throughput and GPU memory use have not been benchmarked; the practical ceiling
+10. The text summary is extractive; it cannot paraphrase or synthesize.
+11. Speech recognition errors propagate into the transcript and the summary.
+12. A visually uniform video cannot have its redundancy reduced and keeps its full budget.
+13. Processing throughput and GPU memory use have not been benchmarked; the practical ceiling
     for the configured 900-second maximum duration on a 4 GB GPU is unmeasured.
-12. SQLite, a single local worker process and local disk storage are development choices;
+14. SQLite, a single local worker process and local disk storage are development choices;
     production storage, database and deployment are not configured.
 
 ---
@@ -606,7 +656,7 @@ does not claim benchmark competitiveness.
 
 VidFuse-V3 implements the components of a multimodal video summarization pipeline: a user can upload a video and
 can receive a verified highlight reel, a timestamped transcript and an extractive summary of the
-moments that were kept, from locally running open-source models at no cost. Visual, acoustic
+spoken content, from locally running open-source models at no cost. Visual, acoustic
 and linguistic evidence are fused on a shared one-second grid by a 562,433-parameter Transformer
 encoder that explicitly represents missing modalities, and the resulting scores are turned into
 a watchable video through budgeted knapsack selection, visual-redundancy suppression,
@@ -635,7 +685,9 @@ state-of-the-art accuracy.
    limit from measurement rather than assumption.
 6. Add an optional abstractive summary from a small local language model, clearly labelled and
    shown alongside the extractive one rather than replacing it.
-7. Production hardening: PostgreSQL, object storage, multiple workers, HTTPS, rate limiting.
+7. Prepare SumMe again, recording the transcription status of each video, and retrain if speech is
+   recovered, so that the text branch is actually trained.
+8. Production hardening: PostgreSQL, object storage, multiple workers, HTTPS, rate limiting.
 
 ---
 
@@ -672,4 +724,4 @@ state-of-the-art accuracy.
 
 **Note on references.** Every entry above is a work that the implementation actually uses or
 that this report actually discusses. Page numbers and DOIs have been omitted rather than
-guessed; they should be completed from the publishers' own records before submission.
+guessed; take them from the publishers' own records when citing.

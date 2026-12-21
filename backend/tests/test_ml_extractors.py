@@ -37,6 +37,17 @@ def test_audio_features_follow_loudness_and_use_the_shared_grid(tmp_path, tools)
     assert not (tmp_path / "command.log").exists()
 
 
+def test_audio_that_starts_late_keeps_its_place_on_the_video_timeline(tmp_path, tools):
+    """The tone starts at second 2 of the video, so it must start at second 2 of the WAV:
+    otherwise every transcript time, and every clip cut from it, is two seconds early."""
+    video, wav = tmp_path / "late.mp4", tmp_path / "a.wav"
+    run_ffmpeg("-f", "lavfi", "-i", "color=red:s=64x48:r=10:d=6",
+               "-itsoffset", "2", "-f", "lavfi", "-i", "sine=f=800:d=4", "-map", "0:v", "-map", "1:a", video)
+    ffmpeg.extract_audio(tools, video, wav, 16000, 60, never)
+    feats, _mask = audio.extract_audio_features(wav, 1.0, 6, never)
+    assert feats[:1, 0].max() < -80 and feats[3:5, 0].min() > -40
+
+
 def test_silent_audio_is_real_data_and_short_audio_is_masked(tmp_path, tools):
     wav = tmp_path / "silent.wav"
     run_ffmpeg("-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "3", wav)
@@ -54,6 +65,15 @@ def test_audio_extraction_reports_a_video_without_audio(tmp_path, tools):
     with pytest.raises(MediaError, match="audio"):
         ffmpeg.extract_audio(tools, video, tmp_path / "a.wav", 16000, 60, never)
     assert not list(tmp_path.glob("command.*"))
+
+
+def test_a_failed_render_is_logged_without_showing_server_paths(tmp_path, tools, caplog):
+    broken = tmp_path / "broken.mp4"
+    broken.write_bytes(b"not a video")
+    with pytest.raises(MediaError) as error:
+        ffmpeg.render_highlight(tools, broken, tmp_path / "highlight.mp4", [(0, 1)], True, 60, never)
+    assert str(error.value) == "The highlight video could not be created."
+    assert "broken.mp4" in caplog.text  # the cause is still available to the operator
 
 
 def test_cancelling_stops_audio_features(tmp_path, tools):

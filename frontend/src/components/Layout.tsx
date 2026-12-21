@@ -12,14 +12,20 @@ const TITLES: Record<string, string> = {
 
 export function Layout() {
   const { state, signOut } = useAuth();
-  const { pathname } = useLocation();
+  const { pathname, hash, key } = useLocation();
   const navigate = useNavigate();
 
   useEffect(() => {
     const title = pathname.startsWith('/videos/') ? 'Video' : (TITLES[pathname] ?? 'Page not found');
-    document.title = `${title} | VidFuse-V3`;
-    window.scrollTo?.(0, 0);
+    document.title = `${title} | VidFuse`;
   }, [pathname]);
+
+  // A link such as /#faq scrolls to that section, from any page; other navigation starts at the top.
+  useEffect(() => {
+    const target = hash ? document.getElementById(hash.slice(1)) : null;
+    if (target) target.scrollIntoView?.();
+    else window.scrollTo?.(0, 0);
+  }, [pathname, hash, key]);
 
   const logOut = () => {
     // Router updates are transitions; batch the sign-out with them so a private page
@@ -67,7 +73,15 @@ export function Layout() {
       <main id="main" className="container">
         <Outlet />
       </main>
-      <footer className="container footer">VidFuse-V3, a final-year B.Tech CSE research project.</footer>
+      <footer className="footer">
+        <div className="container footer-inner">
+          <p>VidFuse — Multimodal Video Summarization and Analysis</p>
+          <nav aria-label="Footer">
+            <Link to="/#how-it-works">How it works</Link>
+            <Link to="/#faq">FAQ</Link>
+          </nav>
+        </div>
+      </footer>
     </>
   );
 }

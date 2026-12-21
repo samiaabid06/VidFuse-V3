@@ -1,4 +1,4 @@
-/** An illustration of the planned pipeline. It does not show data from any real video. */
+/** An illustration of the pipeline. It does not show data from any real video. */
 
 // Highlighted ranges as [start %, width %], shared by all three tracks to show temporal alignment.
 const HIGHLIGHTS: [number, number][] = [
@@ -30,7 +30,7 @@ export function TrackTimeline() {
             <i key={i} style={{ height: `${height}%` }} />
           ))}
         </div>
-        <span className="track-name">Text</span>
+        <span className="track-name">Speech</span>
         <div className="track words">
           {WORDS.map((width, i) => (
             <i key={i} style={{ flexGrow: width }} />
@@ -43,7 +43,7 @@ export function TrackTimeline() {
           <em className="playhead" />
         </div>
       </div>
-      <figcaption>How it is designed to work: the moments that matter across all three tracks become the summary. Illustration only.</figcaption>
+      <figcaption>Moments are scored across all three tracks, and the strongest become the highlight. Illustration only.</figcaption>
     </figure>
   );
 }

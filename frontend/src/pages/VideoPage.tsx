@@ -171,7 +171,21 @@ export function VideoPage() {
     );
   }
   if (!job) {
-    return error ? <Alert tone="error">{error}</Alert> : <p className="muted video-loading">Loading this video…</p>;
+    return error ? (
+      <div className="centered">
+        <Alert tone="error">
+          {error}{' '}
+          <button type="button" className="link-button" onClick={reload}>
+            Try again
+          </button>
+        </Alert>
+        <Link to="/">Back to the dashboard</Link>
+      </div>
+    ) : (
+      <p className="muted video-loading" role="status">
+        Loading this video…
+      </p>
+    );
   }
 
   const url = (path: Parameters<typeof assetUrl>[1]) => (link ? assetUrl(job.video.id, path, link) : undefined);
@@ -193,7 +207,7 @@ export function VideoPage() {
 
       <div className="video-grid">
         <div className="video-main">
-          <section className="card">
+          <section className="card player-card" aria-label="Original video player">
             <SecureVideo src={url('stream')} label="Original video" videoRef={original} />
           </section>
 
@@ -217,7 +231,7 @@ export function VideoPage() {
             <Alert tone="info">
               AI analysis is waiting to start.
               {caps && !caps.libraries_installed && (
-                <> The AI libraries are not installed on this server (missing: {caps.missing_libraries.join(', ')}). See the README.</>
+                <> The AI libraries are not installed on this server (missing: {caps.missing_libraries.join(', ')}). Your administrator can install them.</>
               )}
             </Alert>
           )}
@@ -247,7 +261,7 @@ export function VideoPage() {
                   <>
                     <p className="summary-text">{analysis.summary_text}</p>
                     <p className="muted small">
-                      Extractive: the sentences below are taken from the transcript, not newly written.
+                      Extractive: these sentences are taken from the transcript, not newly written.
                     </p>
                   </>
                 ) : (
@@ -322,7 +336,7 @@ export function VideoPage() {
 
         <aside className="video-side">
           {analysisDone && analysis?.has_highlight && (
-            <section className="card" aria-labelledby="highlight-title">
+            <section className="card highlight-card" aria-labelledby="highlight-title">
               <h2 id="highlight-title">Highlight video</h2>
               <SecureVideo src={url('highlight')} label="Highlight video player" />
               {analysis.highlight_duration_seconds != null && (

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from app.ml import scoring, selection, summary
-from app.ml.features import FeatureSet, speech_coverage
+from app.ml.features import AUDIO_FEATURES, FeatureSet, speech_coverage
 from app.ml.grid import aggregate_mean, bin_count, overlap_matrix, resample_to_grid, time_to_bin
 
 
@@ -205,6 +205,184 @@ def test_a_short_transcript_is_shown_in_full_and_nothing_gives_no_summary():
     assert summary.extractive_summary(["  "], np.eye(1), 3) == (None, [])
 
 
+# ---------- summary and highlight of spoken videos ----------
+
+# A synthetic short talk: introduction, background, then the plan, in lines as Whisper cuts them.
+TALK = [
+    (4, 8, "Hello and welcome to the first session of Botany 210."),
+    (8, 10, "It is a new room."),
+    (10, 12, "My name is Priya Raman."),
+    (12, 15, "I have worked in the plant laboratory"),
+    (15, 18, "for almost twelve years,"),
+    (18, 21, "and I have taught the field course since 2015."),
+    (21, 26, "This year we are offering the complete two semester version of the course."),
+    (26, 27, "Okay."),
+    (27, 31, "Today we will go through the grading policy"),
+    (31, 35, "and after that we will begin with how roots absorb water."),
+]
+
+
+def talk(lines=TALK):
+    from ml_fakes import hash_embedding
+
+    segments = [{"start": float(a), "end": float(b), "text": t} for a, b, t in lines]
+    sentences = summary.build_sentences(segments)
+    vectors = summary.sentence_embeddings(
+        sentences, np.stack([hash_embedding(s["text"]) for s in segments]))
+    texts = [s["text"] for s in sentences]
+    return sentences, vectors, texts, summary.content_scores(texts, vectors)
+
+
+def spoken_moments(scores, lines=TALK, duration=36.0, budget=None):
+    sentences, vectors, _texts, content = talk(lines)
+    return selection.select_spoken_moments(
+        np.asarray(scores, dtype=float), sentences, content, vectors,
+        budget or 0.5 * duration, 2.0, 10.0, 1.0, duration)
+
+
+def test_adjacent_lines_become_whole_sentences_with_their_own_times():
+    sentences, _v, texts, _c = talk()
+    assert "I have worked in the plant laboratory for almost twelve years, " \
+           "and I have taught the field course since 2015." in texts
+    assert len(texts) == 7 and all(t.endswith(".") for t in texts)
+    assert (sentences[3]["start"], sentences[3]["end"]) == (12.0, 21.0)
+
+
+def test_sentences_split_inside_a_line_but_not_at_titles_or_decimals():
+    lines = [(0, 10, "Dr. Lee measured 3.5 grams. Then the"), (10, 14, "scale broke. Why? Nobody knows")]
+    sentences, _v, texts, _c = talk(lines)
+    assert texts == ["Dr. Lee measured 3.5 grams.", "Then the scale broke.", "Why?", "Nobody knows"]
+    assert all(a["end"] <= b["start"] + 1e-9 for a, b in zip(sentences, sentences[1:]))
+    assert sentences[0]["start"] == 0 and sentences[-1]["end"] == 14
+
+
+def test_a_long_pause_or_endless_speech_still_ends_a_sentence():
+    assert talk([(0, 2, "and so on"), (9, 11, "something else")])[2] == ["and so on", "something else"]
+    endless = talk([(i, i + 1, "words without any punctuation at all here") for i in range(40)])[2]
+    assert len(endless) > 1 and all(len(t.split()) <= 60 for t in endless)
+
+
+def test_a_talk_summary_covers_introduction_background_and_plan():
+    _s, vectors, texts, _c = talk()
+    text, chosen = summary.extractive_summary(
+        texts, vectors, summary.sentence_count(len(texts), 10))
+    for part in ("Botany 210", "twelve years", "two semester version", "roots absorb water"):
+        assert part in text
+    assert "Okay." not in text
+    assert chosen == sorted(chosen) and text == " ".join(texts[i] for i in chosen)
+
+
+def test_repeated_sentences_appear_once():
+    lines = [(i * 4, i * 4 + 4, t) for i, t in enumerate(
+        ["Water the seedlings every morning before the sun is high."] * 6
+        + ["Compost improves the soil structure over several seasons.",
+           "Prune the oldest branches late in winter to encourage growth.",
+           "Rotate the crops so that pests cannot settle in one bed."])]
+    _s, vectors, texts, _c = talk(lines)
+    for limit in (3, 4, 20):
+        text, _chosen = summary.extractive_summary(texts, vectors, limit)
+        assert text.count("Water the seedlings") <= 1
+        assert "Compost" in text or "Prune" in text
+
+
+def test_longer_transcripts_get_more_sentences_up_to_the_setting():
+    counts = [summary.sentence_count(n, 10) for n in (1, 5, 15, 40, 400)]
+    assert counts == sorted(counts) and counts[0] == 1 and counts[-1] == 10
+    assert summary.sentence_count(400, 3) == 3
+
+
+def test_spoken_moments_are_ordered_whole_sentences_within_budget_and_video():
+    sentences = talk()[0]
+    for seed in range(20):
+        clips = spoken_moments(np.random.default_rng(seed).random(36))
+        assert clips and sum(b - a for a, b in clips) <= 18 + 1e-6
+        assert all(0 <= a < b <= 36 for a, b in clips)
+        assert all(x[1] < y[0] for x, y in zip(clips, clips[1:]))
+        for s in sentences:  # kept whole or left out, apart from the short lead-in and lead-out
+            inside = sum(max(0, min(b, s["end"]) - max(a, s["start"])) for a, b in clips)
+            assert inside < 0.31 or inside == pytest.approx(s["end"] - s["start"])
+
+
+def test_spoken_moments_do_not_favour_the_ending():
+    """The model rates the end highest, as it did for a real lecture; the start still counts."""
+    clips = spoken_moments(np.linspace(0.2, 0.4, 36))
+    assert clips[0][0] < 12 and clips[-1][1] > 20
+
+
+def test_long_high_scoring_late_sentences_do_not_push_out_the_introduction():
+    lines = [TALK[0], *[(12 + i * 8, 20 + i * 8, t) for i, t in enumerate([
+        "Professor Raman has directed the Greenfield plant laboratory for almost twelve years.",
+        "The Greenfield field course covers 14 habitats across three different mountain regions.",
+        "Students measure 25 species, record the soil chemistry and compare every habitat."])]]
+    scores = np.full(36, 0.15)
+    scores[12:] = 0.4
+    clips = spoken_moments(scores, lines, budget=21.0)
+    assert clips[0][0] <= 4 and clips[0][1] >= 8 and clips[-1][1] >= 28
+
+
+def test_the_model_scores_still_decide_between_equally_informative_sentences():
+    lines = [(i * 6, i * 6 + 5, f"Plot number {i}{i} contains several unusual orchids.") for i in range(6)]
+    for target in (0, 3, 5):
+        scores = np.full(36, 0.1)
+        scores[target * 6: target * 6 + 5] = 0.9
+        [clip] = spoken_moments(scores, lines, budget=6.0)
+        assert clip[0] <= target * 6 and clip[1] >= target * 6 + 5
+
+
+def test_repeated_speech_is_not_selected_twice():
+    same = "Remember to water every seedling before the morning sun arrives."
+    lines = [(0, 5, same), (10, 15, same), (20, 25, same),
+             (30, 35, "Compost gradually improves heavy clay soil structure.")]
+    clips = spoken_moments(np.full(36, 0.5), lines, budget=11.5)
+    assert any(a <= 30 and b >= 35 for a, b in clips)
+
+
+def test_adjacent_sentences_are_joined_into_one_clip():
+    lines = [(0, 4, TALK[0][2]), (4.5, 9, TALK[6][2]), (9.4, 14, TALK[9][2])]
+    assert len(spoken_moments(np.full(16, 0.5), lines, duration=16.0, budget=16.0)) == 1
+
+
+def test_a_fragment_that_cannot_be_extended_is_left_out():
+    lines = [(0, 8, TALK[0][2]), (12, 20, TALK[6][2]), (28, 28.6, "Sure.")]
+    clips = spoken_moments(np.full(36, 0.5), lines, budget=17.8)
+    assert clips and all(b - a >= 2 for a, b in clips)
+    [only] = spoken_moments(np.full(2, 0.5), [(0, 1.2, "Sure.")], duration=1.5, budget=1.5)
+    assert only[0] == 0  # nothing else to show
+
+
+def test_invalid_candidates_are_ignored():
+    vectors = np.eye(4)
+    bad = [{"start": 5.0, "end": 5.0}, {"start": -3.0, "end": 2.0}, {"start": 50.0, "end": 60.0},
+           {"start": 9.0, "end": 4.0}]
+    clips = selection.select_spoken_moments(
+        np.full(20, 0.5), bad, np.ones(4), vectors, 8.0, 2.0, 5.0, 1.0, 20.0)
+    assert clips and all(0 <= a < b <= 20 for a, b in clips)
+    assert selection.select_spoken_moments(
+        np.full(1, 0.5), [], np.ones(0), np.zeros((0, 4)), 1.0, 2.0, 5.0, 1.0, 1.0) == []
+
+
+def test_a_sentence_longer_than_the_budget_still_gives_a_clip():
+    [clip] = spoken_moments(np.full(30, 0.5), [(0, 30, TALK[0][2])], duration=30.0, budget=6.0)
+    assert clip == (0.0, 6.0)
+
+
+def test_speech_budget_follows_the_content_only_for_short_videos():
+    budget = selection.speech_budget
+    assert budget(52, 0.3, 2, 5) == pytest.approx(15.6)  # little to say: the plain share
+    assert budget(52, 0.3, 2, 20) == 20  # more to say: as much as that takes
+    assert budget(52, 0.3, 2, 50) == 26  # but never more than half
+    assert budget(120, 0.3, 2, 100) == 45
+    assert budget(900, 0.3, 2, 500) == 270  # long videos keep the configured share
+    assert budget(1.5, 0.3, 2, 1) == 1.5
+
+
+def test_short_units_fill_the_budget_of_a_one_shot_video():
+    """52 one-second bins, one scene: 9-second units left 6 of the 15 budgeted seconds unused."""
+    pieces = selection.build_segments([(0, 52)], 52, 1.0, min(10.0, 0.3 * 52 / 3), 2.0)
+    clips = selection.select_clips(np.linspace(0, 1, 52), pieces, 0.3, 2.0, 1.0)
+    assert 12 <= sum(b - a + 1 for a, b in clips) <= 15
+
+
 # ---------- fusion model and checkpoints ----------
 
 torch = pytest.importorskip("torch")
@@ -325,3 +503,60 @@ def test_model_scores_explain_by_masking_a_modality(tmp_path):
     assert all(np.nanmin(v) >= 0 for v in result.components.values())
     fs.text_mask[:] = False
     assert "text" not in scoring.model_scores(fs, loaded.predictor()).components
+
+
+def saved_model(tmp_path):
+    from app.ml import checkpoint
+
+    norm = checkpoint.Normalizer(np.zeros(5, np.float32), np.ones(5, np.float32))
+    path = tmp_path / "c.pt"
+    checkpoint.save_checkpoint(path, small_model(), norm, signature(), {}, None, {}, None)
+    return checkpoint.load_checkpoint(path, signature(), "cpu")
+
+
+@pytest.mark.parametrize("name", ["visual", "audio", "text"])
+def test_features_of_the_wrong_size_are_an_error_not_a_missing_modality(tmp_path, name):
+    from app.ml import checkpoint
+
+    loaded, fs = saved_model(tmp_path), feature_set()
+    if name == "audio":
+        loaded.normalizer = checkpoint.Normalizer(np.zeros(6, np.float32), np.ones(6, np.float32))
+    setattr(fs, name, np.pad(getattr(fs, name), ((0, 0), (0, 1))))
+    with pytest.raises(checkpoint.CheckpointError, match=name):
+        loaded.predictor()(fs)
+
+
+def test_audio_feature_order_is_part_of_the_checkpoint_contract(tmp_path):
+    from app.ml import checkpoint
+
+    saved_model(tmp_path)
+    reordered = signature()
+    reordered["audio_features"] = list(reversed(AUDIO_FEATURES))
+    with pytest.raises(checkpoint.CheckpointError, match="audio_features"):
+        checkpoint.load_checkpoint(tmp_path / "c.pt", reordered, "cpu")
+
+
+def test_model_scores_are_finite_and_one_per_bin(tmp_path):
+    fs = feature_set()
+    result = scoring.model_scores(fs, saved_model(tmp_path).predictor())
+    assert result.scores.shape == (fs.n_bins,) and np.isfinite(result.scores).all()
+    assert result.scores.min() >= 0 and result.scores.max() <= 1
+
+
+def test_invalid_model_output_is_refused():
+    for bad in (np.full(20, np.nan), np.zeros(19)):
+        with pytest.raises(scoring.InvalidScoresError):
+            scoring.model_scores(feature_set(), lambda _fs, drop=None, bad=bad: bad)
+
+
+def test_a_modality_that_lowers_a_clip_overall_is_not_given_as_its_reason():
+    def predictor(fs, drop=None):
+        scores = np.full(fs.n_bins, 0.5)
+        if drop == "audio":  # audio helps bin 0 a little and hurts bins 1 to 3 a lot
+            scores[0], scores[1:4] = 0.3, 0.9
+        if drop == "visual":
+            scores -= 0.2
+        return scores
+
+    result = scoring.model_scores(feature_set(), predictor)
+    assert [r["signal"] for r in scoring.explain(result, 0, 3)] == ["visual"]

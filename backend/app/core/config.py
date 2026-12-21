@@ -76,7 +76,7 @@ class Settings(BaseSettings):
     # unsupervised heuristic is used and the result says so.
     checkpoint_path: str | None = None
     summary_budget_ratio: float = Field(default=0.30, gt=0, le=0.5)  # share of the video kept
-    summary_max_sentences: int = Field(default=5, ge=1, le=20)
+    summary_max_sentences: int = Field(default=10, ge=1, le=20)
     segment_max_seconds: float = Field(default=10, ge=1, le=120)  # longest selectable unit
     highlight_min_seconds: float = Field(default=2.0, gt=0, le=60)  # shortest highlight clip
     asset_token_expire_minutes: int = Field(default=10, ge=1, le=120)  # playback/download links

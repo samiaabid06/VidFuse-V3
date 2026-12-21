@@ -56,7 +56,7 @@ export function RegisterPage() {
   }
 
   return (
-    <AuthShell title="Create your account" lead="Create your VidFuse account.">
+    <AuthShell title="Create your account" lead="Upload videos and keep their summaries, highlights and transcripts in one private place.">
       {failure && <Alert tone="error">{failure}</Alert>}
       <form onSubmit={submit} noValidate>
         <FormField
@@ -96,7 +96,7 @@ export function RegisterPage() {
           error={errors.confirm}
         />
         <button type="submit" className="button button-block" disabled={submitting}>
-          {submitting ? 'Creating account...' : 'Create account'}
+          {submitting ? 'Creating account…' : 'Create account'}
         </button>
       </form>
       <p className="muted">

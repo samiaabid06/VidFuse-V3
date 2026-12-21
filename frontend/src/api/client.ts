@@ -12,11 +12,11 @@ export class ApiError extends Error {
   }
 }
 
-export const UNREACHABLE = 'Could not reach the VidFuse server. Check that the backend is running, then try again.';
+export const UNREACHABLE = 'Could not reach the VidFuse server. Check your connection, then try again.';
 
 /** Turns FastAPI's `detail` (string or validation list) into a sentence, without echoing inputs. */
 export function describe(body: unknown, status: number): string {
-  if (status >= 500) return 'The server had a problem. Check the backend terminal, then try again.';
+  if (status >= 500) return 'The server had a problem. Try again in a moment.';
   const detail = (body as { detail?: unknown } | null)?.detail;
   if (typeof detail === 'string') return detail;
   if (Array.isArray(detail)) {

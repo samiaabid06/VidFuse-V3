@@ -34,6 +34,21 @@ def limits(_user: User = Depends(get_current_user)) -> UploadLimits:
     )
 
 
+async def _read_rest(stream, limit: int) -> None:
+    """Receive and discard what is left of a refused upload.
+
+    Answering while the browser is still sending makes the connection reset, and the user then
+    sees "could not reach the server" instead of the reason."""
+    received = 0
+    try:
+        async for chunk in stream:
+            received += len(chunk)
+            if received > limit:
+                return
+    except ClientDisconnect:
+        pass
+
+
 @router.post(
     "",
     response_model=JobPublic,
@@ -65,18 +80,21 @@ async def upload_video(
     )
     if content_length is not None and content_length > settings.max_video_size_bytes:
         raise too_large
+    body = request.stream()
     try:
         return await video_service.store_upload(
-            db, settings, user.id, unquote(x_filename), content_type, request.stream()
+            db, settings, user.id, unquote(x_filename), content_type, body
         )
     except video_service.UploadTooLargeError:
         raise too_large from None
     except InvalidVideoError as error:
+        await _read_rest(body, settings.max_video_size_bytes)
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(error)) from None
     except ClientDisconnect:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "The upload was interrupted.") from None
     except OSError:
         logger.exception("Could not store an upload")
+        await _read_rest(body, settings.max_video_size_bytes)
         raise HTTPException(
             status.HTTP_500_INTERNAL_SERVER_ERROR, "The file could not be saved."
         ) from None

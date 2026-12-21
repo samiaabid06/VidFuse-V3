@@ -5,7 +5,8 @@
 # torch from PyPI on Windows is the CPU build. For an NVIDIA GPU see README.md.
 # Media processing uses numpy, opencv-python-headless and scenedetect-headless.
 # AI analysis, training and evaluation use all the others (see README, 'AI analysis').
-# Verified installable together on Python 3.12 (Linux, 2026-12-12). Not yet verified on Windows.
+# Verified installable together on Python 3.12 (Linux, 2026-12-12). In use on Windows 11 with Python 3.12
+# and the CUDA build of PyTorch.
 
 torch==2.15.0
 torchvision==0.29.2

@@ -128,6 +128,12 @@ describe('uploading', () => {
     expect((await sent()).headers['Content-Type']).toBe('video/x-matroska');
   });
 
+  it('sends the standard content type when the browser reports an unusual one', async () => {
+    const user = await openDashboard();
+    await choose(user, video('talk.mp4', 100, 'video/x-m4v'));
+    expect((await sent()).headers['Content-Type']).toBe('video/mp4');
+  });
+
   it.each([
     ['a wrong type', video('notes.txt', 10, 'text/plain'), /not a supported video/],
     ['an empty file', video('a.mp4', 0), /is empty/],

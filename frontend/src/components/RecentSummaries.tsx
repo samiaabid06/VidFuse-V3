@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ApiError } from '../api/client';
-import { ANALYSIS_STAGES, MEDIA_STAGES, STATUS_LABELS } from '../api/labels';
-import { deleteVideo, listJobs, retryAnalysis, retryJob, type JobList } from '../api/videos';
+import { ANALYSIS_STAGES, MEDIA_STAGES, overallStatus } from '../api/labels';
+import { deleteVideo, listJobs, retryAnalysis, retryJob, type Job, type JobList } from '../api/videos';
 import { useAuth } from '../auth/AuthContext';
 import { readToken } from '../auth/tokenStorage';
 import { formatDuration, formatSize } from '../format';
@@ -11,6 +11,11 @@ import { Alert } from './Alert';
 const PAGE = 5;
 const MAX = 100; // the most the API returns in one request
 const REFRESH_MS = 3_000;
+
+function StatusBadge({ job }: { job: Job }) {
+  const { tone, label } = overallStatus(job);
+  return <span className={`badge badge-${tone}`}>{label}</span>;
+}
 
 export function RecentSummaries({ refreshKey }: { refreshKey: number }) {
   const { state, expireSession } = useAuth();
@@ -117,7 +122,7 @@ export function RecentSummaries({ refreshKey }: { refreshKey: number }) {
                   <Link className="job-name" to={`/videos/${job.id}`}>
                     {job.video.original_filename}
                   </Link>
-                  <span className={`badge badge-${job.status}`}>{STATUS_LABELS[job.status]}</span>
+                  <StatusBadge job={job} />
                 </div>
                 <p className="job-meta">
                   {formatDuration(job.video.duration_seconds)} long, {formatSize(job.video.size_bytes)}, added{' '}
@@ -137,7 +142,7 @@ export function RecentSummaries({ refreshKey }: { refreshKey: number }) {
                 )}
                 {job.status === 'completed' && job.analysis?.status === 'completed' && (
                   <p className="job-meta">
-                    Summary, important moments, transcript and highlight video are ready.{' '}
+                    The analysis is finished.{' '}
                     <Link to={`/videos/${job.id}`}>Open results</Link>
                   </p>
                 )}
@@ -179,7 +184,7 @@ export function RecentSummaries({ refreshKey }: { refreshKey: number }) {
           </ul>
           {!list.worker_running && unfinished && (
             <Alert tone="info">
-              The processing worker is not running, so videos are waiting. Check the backend terminal.
+              The processing worker is not running, so videos are waiting. They will continue when it is back.
             </Alert>
           )}
           {list.total > list.items.length && limit < MAX && (

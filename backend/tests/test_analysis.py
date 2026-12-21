@@ -71,7 +71,9 @@ def test_full_analysis_produces_real_outputs(tmp_path, data_dir, clip):
     moments = result["moments"]
     assert moments and all(0 <= m["start"] < m["end"] <= meta["duration_seconds"] for m in moments)
     total = sum(m["end"] - m["start"] for m in moments)
-    assert total <= max(settings.summary_budget_ratio * meta["duration_seconds"], 2.0) + 1e-6
+    budget = result["extractor"]["selection"]["budget_seconds"]
+    assert total <= budget + 0.01 * len(moments)
+    assert budget <= max(settings.summary_budget_ratio, 0.5) * meta["duration_seconds"]
     assert result["highlight_duration_seconds"] == pytest.approx(total, abs=0.01)
     assert all(m["reasons"] for m in moments)
     assert all((out / "keyframes" / f"{m['index']:02d}.jpg").stat().st_size > 100 for m in moments)
@@ -111,10 +113,8 @@ def test_video_without_audio_has_no_transcript_and_says_so(tmp_path, data_dir, s
     assert json.loads((tmp_path / "out" / "transcript.json").read_text())["segments"] == []
 
 
-def test_speech_outside_the_chosen_moments_says_why_there_is_no_summary(
-    tmp_path, data_dir, clip
-):
-    """Speech was recognised but none of it was kept, so the summary must explain itself
+def test_speech_outside_the_video_says_why_there_is_no_summary(tmp_path, data_dir, clip):
+    """Speech was recognised but at impossible times, so the summary must explain itself
     instead of coming back empty with no reason."""
     settings, tools, meta = media_for(clip, tmp_path / "media", data_dir)
     far_away = [{"start": 100.0, "end": 103.0, "text": "Spoken long after this video ends."}]
@@ -127,14 +127,25 @@ def test_speech_outside_the_chosen_moments_says_why_there_is_no_summary(
     assert result["moments"] and (tmp_path / "out" / "highlight.mp4").is_file()
 
 
-def test_a_sentence_counts_when_most_of_it_was_kept():
-    """Whisper sentences are often longer than one clip; demanding full containment would
-    throw away the speech of a video that has plenty."""
-    inside = analysis._seconds_inside
-    assert inside({"start": 2.0, "end": 4.0}, [(0.0, 3.0)]) == 1.0
-    assert inside({"start": 2.0, "end": 4.0}, [(0.0, 3.0), (3.5, 9.0)]) == 1.5
-    assert inside({"start": 5.0, "end": 6.0}, [(0.0, 3.0)]) == 0.0
-    assert inside({"start": 1.0, "end": 2.0}, [(0.0, 9.0)]) == 1.0
+def test_the_summary_does_not_depend_on_the_highlight(tmp_path, data_dir, clip, monkeypatch):
+    settings, tools, meta = media_for(clip, tmp_path / "media", data_dir)
+    monkeypatch.setattr(analysis.selection, "select_spoken_moments", lambda *a, **k: [(9.5, 11.5)])
+    result = analysis.run_analysis(
+        settings=settings, tools=tools, video=clip, media_dir=tmp_path / "media", media=meta,
+        out_dir=tmp_path / "out", on_stage=lambda _s: None, cancel=never, models=FakeModels())
+    assert SPEECH[0]["text"] in result["summary_text"]  # not in the only clip that was kept
+    assert [(m["start"], m["end"]) for m in result["moments"]] == [(9.5, 11.5)]
+
+
+def test_a_last_line_that_ends_after_the_video_is_clamped(tmp_path, data_dir, clip):
+    settings, tools, meta = media_for(clip, tmp_path / "media", data_dir)
+    late = [{"start": 8.0, "end": 12.6, "text": "The last sentence is cut by the end of the file."}]
+    result = analysis.run_analysis(
+        settings=settings, tools=tools, video=clip, media_dir=tmp_path / "media", media=meta,
+        out_dir=tmp_path / "out", on_stage=lambda _s: None, cancel=never,
+        models=FakeModels(segments=late))
+    assert result["summary_text"] == late[0]["text"]
+    assert max(m["end"] for m in result["moments"]) <= round(meta["duration_seconds"], 2)
 
 
 def test_video_with_audio_but_no_speech(tmp_path, data_dir, clip):
@@ -194,6 +205,32 @@ def test_a_checkpoint_from_other_extractors_stops_the_analysis(tmp_path, data_di
         analysis.run_analysis(
             settings=settings, tools=tools, video=clip, media_dir=tmp_path / "media", media=meta,
             out_dir=tmp_path / "out", on_stage=lambda _s: None, cancel=never, models=FakeModels())
+
+
+@pytest.mark.parametrize("answer", [
+    lambda fs, drop=None: np.full(fs.n_bins, np.nan),
+    lambda fs, drop=None: np.zeros(fs.n_bins + 1),
+    lambda fs, drop=None: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")),
+])
+def test_a_model_that_cannot_score_is_never_reported_as_the_trained_model(
+    tmp_path, data_dir, clip, monkeypatch, answer
+):
+    from types import SimpleNamespace
+
+    settings, tools, meta = media_for(clip, tmp_path / "media", data_dir)
+    path = tmp_path / "vidfuse.pt"
+    path.write_bytes(b"present")
+    monkeypatch.setattr(settings, "checkpoint_path", str(path))
+    loaded = SimpleNamespace(predictor=lambda: answer,
+                             info={"training": {}, "evaluation": None, "code_commit": None})
+    result = analysis.run_analysis(
+        settings=settings, tools=tools, video=clip, media_dir=tmp_path / "media", media=meta,
+        out_dir=tmp_path / "out", on_stage=lambda _s: None, cancel=never, models=FakeModels(),
+        predictor_loader=lambda *_a: loaded)
+    assert result["scoring_method"] == "heuristic" and result["extractor"]["model"] is None
+    assert "could not score this video" in result["extractor"]["scoring_note"]
+    assert any("heuristic was used instead" in w for w in result["warnings"])
+    assert json.loads((tmp_path / "out" / "scores.json").read_text())["method"] == "heuristic"
 
 
 def test_cancellation_stops_the_analysis(tmp_path, data_dir, clip):

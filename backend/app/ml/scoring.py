@@ -33,6 +33,10 @@ HEURISTIC_WEIGHTS = {
 SMOOTHING_BINS = 3
 
 
+class InvalidScoresError(ValueError):
+    """The model returned something that is not one finite score per time bin."""
+
+
 @dataclass
 class ScoreResult:
     method: str  # "heuristic" or "model"
@@ -41,6 +45,9 @@ class ScoreResult:
     components: dict[str, np.ndarray]
     weights: dict[str, float] = field(default_factory=dict)  # heuristic only
     note: str = ""
+    # model only: signed change per bin when a modality is masked. `components` keeps only the
+    # positive part; averaging that over a clip would hide where a modality lowered the score.
+    effects: dict[str, np.ndarray] = field(default_factory=dict)
 
 
 def _unit(x: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -102,7 +109,10 @@ def heuristic_components(fs: FeatureSet, speech_coverage: np.ndarray) -> dict[st
     return {k: v for k, v in parts.items() if np.isfinite(v).any()}
 
 
-def heuristic_scores(fs: FeatureSet, speech_coverage: np.ndarray) -> ScoreResult:
+def heuristic_scores(
+    fs: FeatureSet, speech_coverage: np.ndarray,
+    reason: str = "No trained model checkpoint was available.",
+) -> ScoreResult:
     parts = heuristic_components(fs, speech_coverage)
     n = fs.n_bins
     total, weight = np.zeros(n), np.zeros(n)
@@ -120,35 +130,43 @@ def heuristic_scores(fs: FeatureSet, speech_coverage: np.ndarray) -> ScoreResult
     return ScoreResult(
         "heuristic", scores, parts, dict(HEURISTIC_WEIGHTS),
         "Unsupervised: a weighted mix of real visual, audio and speech signals. "
-        "No trained model checkpoint was available.",
+        + reason,
     )
 
 
 def model_scores(fs: FeatureSet, predictor) -> ScoreResult:
     """Scores from a trained checkpoint. `predictor(fs, drop=None)` returns (n_bins,) scores
     in [0, 1]; components are how much the score falls when one modality is masked out."""
-    base = predictor(fs)
-    components = {}
+    def scores(drop: str | None = None) -> np.ndarray:
+        values = np.asarray(predictor(fs, drop=drop))
+        if values.shape != (fs.n_bins,) or not np.isfinite(values).all():
+            raise InvalidScoresError("the model did not return one finite score per time bin")
+        return values
+
+    base = scores()
+    components, effects = {}, {}
     for name, mask in (("visual", fs.visual_mask), ("audio", fs.audio_mask),
                        ("text", fs.text_mask)):
         if mask.any():
-            drop = np.clip(base - predictor(fs, drop=name), 0, 1)
-            drop[~mask] = np.nan
-            components[name] = drop
+            effect = (base - scores(drop=name)).astype(float)
+            effect[~mask] = np.nan
+            effects[name] = effect
+            components[name] = np.clip(effect, 0, 1)
     return ScoreResult(
         "model", np.clip(base, 0, 1), components, {},
         "Scores from the trained checkpoint. Reasons show how much the score drops when "
         "that modality is masked out.",
+        effects,
     )
 
 
 def explain(result: ScoreResult, b0: int, b1: int, limit: int = 3) -> list[dict]:
     """Why bins b0..b1 (inclusive) scored high: the strongest signals, as 0..1 values."""
     rows = []
-    for name, values in result.components.items():
+    for name, values in (result.effects or result.components).items():
         window = values[b0: b1 + 1]
         if np.isfinite(window).any():
-            level = float(np.nanmean(window))
+            level = max(float(np.nanmean(window)), 0.0)
             weight = result.weights.get(name, 1.0)
             rows.append((name, level * (weight if result.method == "heuristic" else 1.0), level))
     rows.sort(key=lambda r: r[1], reverse=True)

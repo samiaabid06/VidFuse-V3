@@ -83,7 +83,12 @@ def predict_scores(loaded: LoadedModel, fs: FeatureSet, drop: str | None = None)
     # A modality that is missing (or switched off for explanation) is fully masked; its
     # numbers are never read, so the placeholder zeros carry no information.
     def tensors(name: str, dim: int, values: np.ndarray, mask: np.ndarray):
-        if drop == name or not mask.any() or values.shape[1] != dim:
+        if mask.any() and values.shape[1] != dim:
+            # Masking it instead would silently score the video without this modality.
+            raise CheckpointError(
+                f"The checkpoint expects {dim} {name} features per time bin, but {values.shape[1]} "
+                "were extracted. Retrain it, or restore the matching settings.")
+        if drop == name or not mask.any():
             return np.zeros((n, dim), np.float32), np.zeros(n, bool)
         return values, mask
 

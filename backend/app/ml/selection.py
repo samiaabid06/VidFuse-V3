@@ -178,4 +178,163 @@ def clip_times(clips: list[tuple[int, int]], step: float, duration: float) -> li
     return [(a * step, min((b + 1) * step, duration)) for a, b in clips]
 
 
-__all__ = ["bin_count", "build_segments", "clip_times", "knapsack", "select_clips"]
+# ---------- videos with speech ----------
+# A fixed share of a short video is only a few seconds, too little for even its main points.
+# When there is enough to say, a short highlight may grow up to these limits instead.
+SHORT_HIGHLIGHT_SECONDS = 45.0
+SHORT_HIGHLIGHT_SHARE = 0.5
+
+_LEAD_IN, _LEAD_OUT = 0.15, 0.3  # seconds kept around speech, so words are not clipped
+_BRIDGE_SECONDS = 1.0  # a shorter gap between two chosen clips is kept instead of cut out
+
+
+def speech_budget(duration: float, ratio: float, min_seconds: float, key_seconds: float) -> float:
+    """Highlight length in seconds: `ratio` of the video, or for a short video as much as its
+    `key_seconds` of important speech need, within the short-highlight limits."""
+    short = min(key_seconds, SHORT_HIGHLIGHT_SHARE * duration, SHORT_HIGHLIGHT_SECONDS)
+    return min(max(ratio * duration, short, min_seconds), duration)
+
+
+def scale_scores(scores: np.ndarray) -> np.ndarray:
+    """Scores relative to this video, 0 to 1. A trained model's raw values can sit in a narrow
+    band, so only their order and spacing within one video carry information."""
+    low, high = np.percentile(scores, [5, 95])
+    if high - low < 1e-6:
+        return np.full(len(scores), 0.5)
+    return np.clip((scores - low) / (high - low), 0, 1)
+
+
+def _span_mean(values: np.ndarray, start: float, end: float, step: float) -> float:
+    """Mean of a per-bin signal over a time span, weighted by seconds of overlap."""
+    first, last = bins_of(start, end, step, len(values))
+    weight = np.array([max(min(end, (i + 1) * step) - max(start, i * step), 0.0)
+                       for i in range(first, last + 1)])
+    return float(values[first:last + 1] @ weight / weight.sum()) if weight.sum() > 0 \
+        else float(values[first])
+
+
+def bins_of(start: float, end: float, step: float, n_bins: int) -> tuple[int, int]:
+    """The inclusive range of grid bins that a time span touches."""
+    first = min(int(start / step + 1e-9), n_bins - 1)
+    return first, min(max(int(np.ceil(end / step - 1e-9)) - 1, first), n_bins - 1)
+
+
+def merge_times(times: list[tuple[float, float]], gap: float) -> list[tuple[float, float]]:
+    """Time-ordered clips, joined where they overlap or are less than `gap` seconds apart."""
+    merged: list[tuple[float, float]] = []
+    for start, end in sorted(times):
+        if merged and start - merged[-1][1] <= gap:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _silent_spans(sentences, duration, min_seconds, max_seconds):
+    spans, position = [], 0.0
+    for start, end in [*((s["start"], s["end"]) for s in sentences), (duration, duration)]:
+        length = start - position
+        if length >= min_seconds:
+            parts = int(np.ceil(length / max_seconds))
+            spans += [(position + k * length / parts, position + (k + 1) * length / parts)
+                      for k in range(parts)]
+        position = max(position, end)
+    return spans
+
+
+def select_spoken_moments(
+    scores: np.ndarray, sentences: list[dict], content: np.ndarray, embeddings: np.ndarray,
+    budget: float, min_seconds: float, max_seconds: float, step: float, duration: float,
+) -> list[tuple[float, float]]:
+    """Choose whole sentences (and footage without speech) for the highlight.
+
+    `scores` are the multimodal bin scores and `content` how important each sentence is to the
+    transcript. Both count: half each when someone speaks throughout, with the transcript
+    counting less the less speech there is. Every part of the video is represented before any gets
+    a second clip, a sentence next to a chosen one is slightly preferred, and one that repeats
+    what was chosen is held back. Returns ordered, non-overlapping (start, end) seconds within
+    `budget`; empty only when there is nothing to choose from."""
+    valid = [i for i, s in enumerate(sentences)
+             if 0 <= s["start"] < s["end"] <= duration + 1e-6 and np.isfinite(content[i])]
+    sentences = [sentences[i] for i in valid]
+    content, embeddings = np.asarray(content)[valid], np.asarray(embeddings)[valid]
+    relative = scale_scores(scores)
+    spoken = sum(s["end"] - s["start"] for s in sentences)
+    text_weight = 0.5 * min(spoken / (0.5 * duration), 1.0)
+
+    # Candidate clips: (start, end, value, sentence index or None).
+    units = []
+    for i, s in enumerate(sentences):
+        before = sentences[i - 1]["end"] if i else 0.0
+        after = sentences[i + 1]["start"] if i + 1 < len(sentences) else duration
+        start = max(s["start"] - _LEAD_IN, min((before + s["start"]) / 2, s["start"]), 0.0)
+        end = min(s["end"] + _LEAD_OUT, max((after + s["end"]) / 2, s["end"]), duration)
+        value = text_weight * float(content[i]) + \
+            (1 - text_weight) * _span_mean(relative, start, end, step)
+        units.append((start, end, value, i))
+    for start, end in _silent_spans(sentences, duration, min_seconds, max_seconds):
+        units.append((start, end, (1 - text_weight) * _span_mean(relative, start, end, step), None))
+    if not units:
+        return []
+    units.sort()
+
+    n_parts = max(min(int(round(budget / 6)), len(units)), 1)
+    part = [min(int((u[0] + u[1]) / 2 / duration * n_parts), n_parts - 1) for u in units]
+    typical = float(np.median([u[2] for u in units]))
+    # Clips that may stand for their part of the timeline. Speech qualifies by what is said, so a
+    # low model score alone cannot remove, say, the introduction; silence needs a good score.
+    worthy = {k for k, (_s, _e, value, i) in enumerate(units)
+              if (value >= 0.75 * typical if i is None
+                  else content[i] >= 0.5 * float(np.median(content)))}
+    chosen: list[int] = []
+
+    def clips_with(indices) -> list[tuple[float, float]]:
+        return merge_times([units[i][:2] for i in indices], _BRIDGE_SECONDS)
+
+    def gain(i: int) -> float:
+        value = units[i][2]
+        # Each part of the timeline first gets its best clip, if it has one worth showing. A
+        # smaller bonus lets a few long, high-scoring sentences at one end use up the budget.
+        if i in worthy and part[i] not in {part[j] for j in chosen}:
+            value += 1.0
+        if i - 1 in chosen or i + 1 in chosen:
+            value += 0.05
+        if units[i][3] is not None:
+            repeated = max((float(embeddings[units[i][3]] @ embeddings[units[j][3]])
+                            for j in chosen if units[j][3] is not None), default=0.0)
+            value -= 0.8 * max(repeated - 0.5, 0.0)
+        return value
+
+    def length(clips) -> float:
+        return sum(end - start for start, end in clips)
+
+    waiting = set(range(len(units)))
+    while waiting:
+        best = max(sorted(waiting), key=gain)
+        waiting.discard(best)
+        if chosen and gain(best) < 0.5 * typical:
+            break
+        if length(clips_with([*chosen, best])) <= budget + 1e-6:
+            chosen.append(best)
+
+    if not chosen:  # every sentence is longer than the budget: open the best one
+        start, end, *_ = max(units, key=lambda u: u[2])
+        return [(start, min(start + budget, end))]
+
+    # A clip of a second or so is hard to follow: add its better neighbour if that fits, and
+    # otherwise leave it out, unless there is nothing else.
+    for i in sorted(chosen):
+        clip = next(c for c in clips_with(chosen) if c[0] <= units[i][0] and units[i][1] <= c[1])
+        if clip[1] - clip[0] >= min_seconds:
+            continue
+        for j in sorted((j for j in (i - 1, i + 1) if 0 <= j < len(units) and j not in chosen),
+                        key=lambda j: -units[j][2]):
+            if length(clips_with([*chosen, j])) <= budget + 1e-6:
+                chosen.append(j)
+                break
+    clips = clips_with(chosen)
+    return [c for c in clips if c[1] - c[0] >= min_seconds] or clips
+
+
+__all__ = ["bin_count", "build_segments", "clip_times", "knapsack", "select_clips",
+           "select_spoken_moments", "speech_budget"]

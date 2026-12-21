@@ -42,7 +42,7 @@ export function LoginPage() {
   }
 
   return (
-    <AuthShell title="Sign in" lead="Welcome back to VidFuse-V3.">
+    <AuthShell title="Sign in" lead="Welcome back. Your videos and summaries are where you left them.">
       {registeredEmail && !failure && <Alert tone="success">Account created. Sign in to continue.</Alert>}
       {state.status === 'anonymous' && state.notice && <Alert tone="info">{state.notice}</Alert>}
       {failure && <Alert tone="error">{failure}</Alert>}

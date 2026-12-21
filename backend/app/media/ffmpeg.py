@@ -1,6 +1,7 @@
 """Probing and frame sampling with the ffprobe and ffmpeg programs."""
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -10,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.media.errors import CancelCheck, Cancelled, MediaError
+
+logger = logging.getLogger("vidfuse.media")
 
 # Only read local files, and only with the demuxer that matches the accepted type, so a
 # crafted upload cannot make FFmpeg open other files or network addresses.
@@ -151,6 +154,31 @@ def probe(tools: Tools, video: Path, folder: Path, timeout: float, cancel: Cance
     )
 
 
+def measure_duration(
+    tools: Tools, video: Path, folder: Path, timeout: float, cancel: CancelCheck
+) -> float | None:
+    """Length in seconds of a file whose header does not state it, as recorders and streaming
+    downloads write it. Reads the packet times if ffprobe has no other answer; decodes nothing."""
+    info = probe(tools, video, folder, timeout, cancel)
+    if info.duration:
+        return info.duration
+    code, out, _ = _run(
+        [tools.ffprobe, "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0",
+         "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0",
+         str(video.resolve())],
+        folder, timeout, cancel,
+    )
+    if code != 0:
+        raise MediaError("The video could not be read. It may be damaged or incomplete.")
+    last = 0.0
+    with out.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            values = [_number(v) for v in line.strip().split(",")[:2]]
+            if values[0] is not None:
+                last = max(last, values[0] + ((values[1] if len(values) > 1 else 0) or 0))
+    return last or None
+
+
 def sample_frames(
     tools: Tools, video: Path, folder: Path, interval: float, max_width: int,
     max_seconds: float, timeout: float, cancel: CancelCheck,
@@ -190,12 +218,15 @@ def sample_frames(
 def extract_audio(
     tools: Tools, video: Path, wav: Path, sample_rate: int, timeout: float, cancel: CancelCheck
 ) -> None:
-    """Decode the first audio track to a mono 16-bit WAV at `sample_rate`."""
+    """Decode the first audio track to a mono 16-bit WAV at `sample_rate`.
+
+    Second 0 of the WAV is second 0 of the video: audio that starts late, or has holes in it,
+    is padded with silence. Otherwise every transcript time after that point would be early."""
     folder = wav.parent
     code, _, log = _run(
         [tools.ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error", "-y",
          "-protocol_whitelist", "file", "-i", str(video.resolve()),
-         "-map", "0:a:0", "-vn", "-sn", "-ac", "1", "-ar", str(sample_rate),
+         "-map", "0:a:0", "-vn", "-sn", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", str(sample_rate),
          "-c:a", "pcm_s16le", "-f", "wav", wav.name],
         folder, timeout, cancel,
     )
@@ -249,11 +280,9 @@ def render_highlight(
     if "No space left on device" in text:
         raise OSError("No space left on device")
     if code != 0 or not output.is_file() or output.stat().st_size < 100:
-        detail = text.strip()[-1800:]
-        message = "The highlight video could not be created."
-        if detail:
-            message += f" FFmpeg diagnostic: {detail}"
-        raise MediaError(message)
+        # FFmpeg names the input file in its output: log it, never show it to the video's owner.
+        logger.error("FFmpeg could not render a highlight: %s", text.strip()[-1800:] or f"exit code {code}")
+        raise MediaError("The highlight video could not be created.")
 
 
 def verify_highlight(

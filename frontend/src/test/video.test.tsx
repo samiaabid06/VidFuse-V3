@@ -109,6 +109,13 @@ describe('video page', () => {
     expect(screen.getByText('Welcome to the lighthouse.')).toBeTruthy();
   });
 
+  it('shows a long summary completely', async () => {
+    const summary = Array.from({ length: 10 }, (_, i) => `Sentence ${i} explains another part of the tour in detail.`).join(' ');
+    server.analysis = { ...ANALYSIS, summary_text: summary };
+    await open();
+    expect(await screen.findByText(summary)).toBeTruthy();
+  });
+
   it('says when there is no speech instead of inventing a summary', async () => {
     server.analysis = { ...ANALYSIS, transcript_status: 'no_speech', summary_text: null, summary_note: 'No speech was detected, so there is no transcript or text summary.' };
     await open();
@@ -168,6 +175,20 @@ describe('video page', () => {
     expect(await screen.findByText('No uploads yet')).toBeTruthy();
   });
 
+  it('offers to try again when the video cannot be loaded', async () => {
+    const working = globalThis.fetch;
+    let offline = true;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (offline && /\/jobs\/job1$/.test(url)) throw new TypeError('offline');
+      return working(url, init);
+    }));
+    const user = await open();
+    expect((await screen.findByRole('alert')).textContent).toMatch(/could not reach/i);
+    offline = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('The keeper explains how the lamp works.')).toBeTruthy();
+  });
+
   it('shows a clear page for a video that does not exist', async () => {
     server.deleted = true;
     await open();
@@ -180,12 +201,24 @@ describe('dashboard list', () => {
     const user = await open('/');
     const link = await screen.findByRole('link', { name: 'tour.mp4' });
     expect(link.getAttribute('href')).toBe('/videos/job1');
-    expect(screen.getByText(/Summary, important moments, transcript and highlight video are ready/)).toBeTruthy();
+    expect(screen.getByText('Completed')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Open results' }).getAttribute('href')).toBe('/videos/job1');
     await user.click(screen.getByRole('button', { name: 'Delete' }));
     expect(screen.getByText(/Delete this video and all its files\?/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Yes, delete' }));
     await waitFor(() => expect(server.calls).toContain('DELETE /api/v1/videos/vid1'));
     expect(await screen.findByText('No uploads yet')).toBeTruthy();
+  });
+
+  it.each([
+    ['queued', 'Analysing'],
+    ['processing', 'Analysing'],
+    ['failed', 'Analysis failed'],
+  ])('does not call a video completed while its analysis is %s', async (status, label) => {
+    server.job = job({ analysis: { status, stage: null, error_message: null, finished_at: null } });
+    await open('/');
+    expect(await screen.findByText(label)).toBeTruthy();
+    expect(screen.queryByText('Completed')).toBeNull();
   });
 
   it('retries a failed analysis from the list', async () => {
