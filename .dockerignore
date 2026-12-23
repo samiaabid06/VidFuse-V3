@@ -1,0 +1,14 @@
+# Keep the build context small and secret-free.
+.git
+.env
+.env.*
+.venv
+**/__pycache__
+**/.pytest_cache
+data
+frontend
+ml
+scripts
+*.md
+backend/tests
+deploy/checkpoints/*.backup

@@ -60,3 +60,18 @@ def test_invalid_app_env_is_rejected(monkeypatch):
     monkeypatch.setenv("APP_ENV", "staging")
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
+
+
+@pytest.mark.parametrize("given", [
+    "postgres://u:p@db.example:5432/vidfuse",
+    "postgresql://u:p@db.example:5432/vidfuse",
+])
+def test_provider_postgres_urls_use_the_installed_psycopg_driver(monkeypatch, given):
+    monkeypatch.setenv("DATABASE_URL", given)
+    url = Settings(_env_file=None).database_url
+    assert url == "postgresql+psycopg://u:p@db.example:5432/vidfuse"
+
+
+def test_explicit_postgres_driver_is_kept(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@db.example/vidfuse")
+    assert Settings(_env_file=None).database_url == "postgresql+psycopg://u:p@db.example/vidfuse"

@@ -43,3 +43,6 @@ data/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Production model checkpoint baked into the backend image (small, ~2 MB)
+!deploy/checkpoints/vidfuse.pt

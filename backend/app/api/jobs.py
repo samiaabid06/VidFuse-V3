@@ -9,7 +9,7 @@ from app.db.session import get_db
 from app.models import Job, User, VideoMedia
 from app.models.job import JobStatus
 from app.schemas.job import JobList, JobPublic, MediaResult
-from app.services import job_service, worker_status
+from app.services import job_service, remote_storage, worker_status
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
@@ -42,6 +42,7 @@ def get_job(job_id: str, user: User = Depends(get_current_user), db: Session = D
 @router.post("/{job_id}/retry", response_model=JobPublic)
 def retry_job(job_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     job = _owned_job(db, user, job_id)
+    remote_storage.ensure_local(get_settings(), job.video.storage_key)
     if not (get_settings().data_path / job.video.storage_key).is_file():
         raise HTTPException(status.HTTP_409_CONFLICT, "The video file is gone. Upload it again.")
     if not job_service.requeue_failed_job(db, user.id, job_id):
@@ -56,6 +57,7 @@ def get_media(job_id: str, user: User = Depends(get_current_user), db: Session =
     media = db.get(VideoMedia, job.video_id)
     if job.status != JobStatus.COMPLETED or media is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "This video has not been processed.")
+    remote_storage.ensure_local(get_settings(), media.artifacts_key, is_dir=True)
     folder = get_settings().data_path / media.artifacts_key
     try:
         frames = json.loads((folder / "frames.json").read_text(encoding="utf-8"))

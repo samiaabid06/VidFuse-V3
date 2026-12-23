@@ -81,6 +81,11 @@ class Settings(BaseSettings):
     highlight_min_seconds: float = Field(default=2.0, gt=0, le=60)  # shortest highlight clip
     asset_token_expire_minutes: int = Field(default=10, ge=1, le=120)  # playback/download links
 
+    # --- Remote storage (hosts whose disk is wiped on restart) ---
+    # A Hugging Face dataset repository such as "user/vidfuse-storage" that mirrors uploads and
+    # results (see app/services/remote_storage.py). None: files live only in DATA_DIR.
+    remote_storage_repo: str | None = None
+
     @property
     def checkpoint_file(self) -> Path:
         if self.checkpoint_path:
@@ -123,6 +128,17 @@ class Settings(BaseSettings):
     def reject_wildcard_origin(cls, value: list[str]) -> list[str]:
         if "*" in value:
             raise ValueError("'*' is not allowed; list the exact origins")
+        return value
+
+    @field_validator("database_url", "test_database_url", mode="before")
+    @classmethod
+    def use_installed_postgres_driver(cls, value):
+        # Hosting providers (Railway, Render, Heroku...) hand out postgres:// or postgresql://
+        # URLs, which SQLAlchemy maps to psycopg2. Only psycopg 3 is installed.
+        if isinstance(value, str):
+            for prefix in ("postgres://", "postgresql://"):
+                if value.startswith(prefix):
+                    return "postgresql+psycopg://" + value[len(prefix):]
         return value
 
     @field_validator("database_url", "test_database_url")

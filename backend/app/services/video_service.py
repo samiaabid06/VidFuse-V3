@@ -3,6 +3,7 @@
 import logging
 import shutil
 import tempfile
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from app.media.promote import remove_file, replace_path
 from app.models import Job, Video, VideoAnalysis, VideoMedia
 from app.models.video import new_id
 from app.services import video_validation as validation
+from app.services import remote_storage
 from app.services.file_access import safe_data_path
 
 logger = logging.getLogger(__name__)
@@ -156,6 +158,9 @@ def delete_video(db: Session, settings: Settings, user_id: int, video_id: str) -
         db.rollback()
         raise
     remove_files(settings, [storage_key, f"processed/{video_id}"])
+    if remote_storage.enabled(settings):  # a network call: keep it out of the response time
+        threading.Thread(target=remote_storage.delete, daemon=True,
+                         args=(settings, [storage_key, f"processed/{video_id}"])).start()
     return True
 
 

@@ -15,6 +15,7 @@ from app.models import Job, User, VideoAnalysis
 from app.schemas.analysis import AccessToken
 from app.schemas.job import JobPublic, UploadLimits
 from app.services import video_service
+from app.services import remote_storage
 from app.services.file_access import file_response, safe_data_path
 from app.services.video_validation import ALLOWED_TYPES, InvalidVideoError
 
@@ -116,6 +117,7 @@ def _analysis_folder(db: Session, video_id: str):
     row = db.get(VideoAnalysis, video_id)
     if row is None or row.status != "completed" or not row.artifacts_key:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No analysis results for this video")
+    remote_storage.ensure_local(get_settings(), row.artifacts_key, is_dir=True)
     try:
         return safe_data_path(get_settings(), row.artifacts_key)
     except ValueError:
@@ -140,6 +142,7 @@ def stream_original(
 ):
     """The original upload, with HTTP Range support for seeking."""
     video = _owned(db, user, video_id)
+    remote_storage.ensure_local(get_settings(), video.storage_key)
     try:
         path = safe_data_path(get_settings(), video.storage_key)
     except ValueError:
@@ -177,6 +180,7 @@ def download(
     video = _owned(db, user, video_id)
     stem = video.original_filename.rsplit(".", 1)[0] or "video"
     if kind == "original":
+        remote_storage.ensure_local(get_settings(), video.storage_key)
         path = safe_data_path(get_settings(), video.storage_key)
         return file_response(request, path, video.content_type, video.original_filename)
     folder = _analysis_folder(db, video_id)

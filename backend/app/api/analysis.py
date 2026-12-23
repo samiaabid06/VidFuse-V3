@@ -11,6 +11,7 @@ from app.ml import availability
 from app.schemas.analysis import AnalysisResult, Capabilities, Transcript
 from app.schemas.job import JobPublic
 from app.services import analysis_service, job_service
+from app.services import remote_storage
 from app.services.file_access import safe_data_path
 
 router = APIRouter(prefix="/jobs/{job_id}/analysis", tags=["analysis"])
@@ -49,6 +50,7 @@ def get_analysis(
     done = row.status == "completed"
     has_highlight = False
     if done and row.artifacts_key:
+        remote_storage.ensure_local(get_settings(), row.artifacts_key, is_dir=True)
         try:
             has_highlight = (safe_data_path(get_settings(), row.artifacts_key)
                              / "highlight.mp4").is_file()
@@ -74,6 +76,7 @@ def get_transcript(
     _job, row = _owned_analysis(db, user, job_id)
     if row.status != "completed" or not row.artifacts_key:
         raise HTTPException(status.HTTP_409_CONFLICT, "The analysis is not finished.")
+    remote_storage.ensure_local(get_settings(), row.artifacts_key, is_dir=True)
     try:
         path = safe_data_path(get_settings(), row.artifacts_key) / "transcript.json"
         return json.loads(path.read_text(encoding="utf-8"))

@@ -24,7 +24,9 @@ from app.media.errors import Cancelled, MediaError
 from app.media.promote import promote_directory
 from app.ml import availability
 from app.models import Job, Video, VideoAnalysis, VideoMedia
-from app.services import analysis_service, job_service, video_service, worker_status
+from app.services import (
+    analysis_service, job_service, remote_storage, video_service, worker_status,
+)
 from app.services.worker_supervisor import SETUP_FAILED
 
 logger = logging.getLogger("vidfuse.worker")
@@ -90,12 +92,15 @@ def process_job(
 
         try:
             video = settings.data_path / job.video.storage_key
+            remote_storage.ensure_local(settings, job.video.storage_key)
             if not video.is_file():
                 raise MediaError("The video file is gone. Upload it again.")
+            remote_storage.push_if_missing(settings, job.video.storage_key)
             _remove_unrecorded_results(sessions, settings, job.video_id, root)
             metadata = process_video(tools, settings, video, staging, on_stage, cancel)
             final = root / f"run-{uuid.uuid4().hex[:12]}"
             promote_directory(staging, final)
+            remote_storage.mark_complete(final)
             record = VideoMedia(
                 video_id=job.video_id,
                 artifacts_key=final.relative_to(settings.data_path).as_posix(),
@@ -113,6 +118,7 @@ def process_job(
                     shutil.rmtree(final, ignore_errors=True)
             if saved:
                 logger.info("Job %s completed", job.id)
+                remote_storage.push(settings, record.artifacts_key)
         except Cancelled:
             if stop.is_set():
                 with sessions() as db:
@@ -166,6 +172,9 @@ def process_analysis(
                 source = settings.data_path / video.storage_key
                 media_dir = settings.data_path / media.artifacts_key
                 facts = {"duration_seconds": media.duration_seconds, "has_audio": media.has_audio}
+                keys = (video.storage_key, media.artifacts_key)
+            remote_storage.ensure_local(settings, keys[0])
+            remote_storage.ensure_local(settings, keys[1], is_dir=True)
             if not source.is_file():
                 raise MediaError("The video file is gone. Upload it again.")
             for leftover in (*media_dir.glob(".analysis-tmp-*"),
@@ -178,6 +187,7 @@ def process_analysis(
             )
             final = media_dir / "analysis"
             promote_directory(staging, final)
+            remote_storage.mark_complete(final)
             saved = False
             try:
                 with sessions() as db:
@@ -189,6 +199,7 @@ def process_analysis(
                     shutil.rmtree(final, ignore_errors=True)
             if saved:
                 logger.info("Analysis of video %s completed", video_id)
+                remote_storage.push(settings, final.relative_to(settings.data_path).as_posix())
         except Cancelled:
             if stop.is_set():
                 with sessions() as db:
